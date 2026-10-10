@@ -2353,8 +2353,9 @@ int TaskRegister::register_paged_attention_sm100_task(
   // params[11]: has_sink      (1 = an 8th input holds the per-head sinks)
   // params[12]: group_id      (which KV group's page table this layer reads)
   // params[13]: page_stride   (token slots between pages)
-  if (params.size() != 14) {
-    throw std::runtime_error("paged_attention_sm100 expects 14 params, got " +
+  // params[14]: max_tokens_per_request (rows the per-CTA buffers hold)
+  if (params.size() != 15) {
+    throw std::runtime_error("paged_attention_sm100 expects 15 params, got " +
                              std::to_string(params.size()));
   }
   int group_id = params[12];
@@ -2391,6 +2392,12 @@ int TaskRegister::register_paged_attention_sm100_task(
   float qk_eps;
   memcpy(&qk_eps, &params[9], sizeof(float));
   int window_size = params[10];
+  // A request never holds more query rows than this, so the task only needs
+  // buffers for that many. The scheduler enforces the same cap.
+  int const max_tokens_per_request = params[14];
+  assert(max_tokens_per_request > 0 && max_tokens_per_request <= max_tokens);
+  assert(q_len_override <= max_tokens_per_request);
+  max_tokens = max_tokens_per_request;
   // Assert that k_cache has the same head_dim
   assert(input_ops[1]->output_tensors[0].num_dims == 4);
   assert(head_dim == input_ops[1]->output_tensors[0].dim[3]);
