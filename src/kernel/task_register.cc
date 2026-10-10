@@ -2442,7 +2442,8 @@ int TaskRegister::register_paged_attention_sm100_task(
   code.e("    task_desc->input_ptrs[6],");
   code.e("    $f,", qk_eps);
   code.e("    $f,", qk_eps);
-  code.e("    $);", has_sink ? "task_desc->input_ptrs[7]" : "nullptr");
+  code.e("    $,", has_sink ? "task_desc->input_ptrs[7]" : "nullptr");
+  code.e("    runtime_config.paged_kv_first_page_buffer[$]);", group_id);
   return register_task_variant(TASK_ATTN_SM100, code.to_string());
 }
 

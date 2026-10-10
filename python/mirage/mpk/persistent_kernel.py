@@ -476,14 +476,9 @@ class PersistentKernel:
         # Caps attention's per-CTA buffer sizing by one request instead of
         # the whole batch. Unset = MPK_MAX_TOKENS_PER_REQUEST env var, else
         # the whole batch (unchanged behavior).
-        if max_tokens_per_request is None:
-            env_t = os.environ.get("MPK_MAX_TOKENS_PER_REQUEST")
-            max_tokens_per_request = (int(env_t) if env_t
-                                      else max_num_batched_tokens)
-        assert 1 <= max_tokens_per_request <= max_num_batched_tokens, (
-            f"max_tokens_per_request={max_tokens_per_request} must be in "
-            f"[1, max_num_batched_tokens={max_num_batched_tokens}]")
-        self.max_tokens_per_request = max_tokens_per_request
+        from .kvcache import resolve_max_tokens_per_request
+        self.max_tokens_per_request = resolve_max_tokens_per_request(
+            max_tokens_per_request, max_num_batched_tokens)
         self.eos_token_id = eos_token_id
         self.kn_graph = KNGraph(CyKNGraph(disable_fingerprint=True))
         # Prevent GC of PyTorch tensors whose GPU pointers are baked into the
@@ -496,6 +491,12 @@ class PersistentKernel:
             if _snap_key not in self.meta_tensors and self.mode != "online_pinned":
                 self.meta_tensors[_snap_key] = torch.empty(
                     self._kv_indices_span(_g), dtype=torch.int32, device="cuda")
+            # Absolute page of each segment's first entry (sliding window).
+            _first_key = f"paged_kv_first_page_buffer_{_g}"
+            if _first_key not in self.meta_tensors:
+                self.meta_tensors[_first_key] = torch.zeros(
+                    self.max_num_batched_requests, dtype=torch.int32,
+                    device="cuda")
         self.profiler_tensor = profiler_tensor
         self.trace_name = trace_name
         self.use_nvshmem = world_size > 1
@@ -575,7 +576,7 @@ class PersistentKernel:
             pages_per_request(g.block_size,
                               g.window_size if recycles else 0,
                               self.max_seq_length,
-                              self.max_num_batched_tokens)
+                              self.max_tokens_per_request)
             for g in self.kv_groups
         ]
         # online_pinned stages the page table in STATIC shared memory, which
@@ -1303,7 +1304,8 @@ class PersistentKernel:
             keys += [f"paged_kv_indptr_buffer_{g}",
                      f"paged_kv_indices_buffer_{g}",
                      f"paged_kv_last_page_len_buffer_{g}",
-                     f"paged_kv_indices_snapshot_{g}"]
+                     f"paged_kv_indices_snapshot_{g}",
+                     f"paged_kv_first_page_buffer_{g}"]
         if self.mode == "online_pinned":
             keys += ["pinned_req_ready", "pinned_req_request_id",
                      "pinned_req_prompt_len", "pinned_req_initial_step",

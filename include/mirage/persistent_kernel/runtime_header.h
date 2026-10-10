@@ -375,6 +375,9 @@ struct RuntimeConfig {
                                                      // in-place compaction
   int *paged_kv_last_page_len_buffer[MPK_NUM_KV_GROUPS]; // Metadata for LLM
                                                          // serving
+  // Absolute page number of the first entry in a request's segment. Nonzero
+  // only for a SWA group.
+  int *paged_kv_first_page_buffer[MPK_NUM_KV_GROUPS];
   int kv_group_block_sizes[MPK_NUM_KV_GROUPS];           // Set at init, used by
                                                          // prepare_next_batch
   // Sliding-window length in tokens per group, 0 = full attention.

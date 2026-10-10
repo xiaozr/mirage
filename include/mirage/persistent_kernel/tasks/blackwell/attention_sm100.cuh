@@ -79,7 +79,9 @@ __device__ __forceinline__ void multitoken_paged_attention_sm100_task_impl(
     float k_eps,
     // Attention sinks: NUM_QO_PER_KV learned logits, one per query head of
     // this task's KV head. nullptr = no sinks.
-    void const *sink_ptr = nullptr) {
+    void const *sink_ptr = nullptr,
+    // Absolute page of each segment's first entry. nullptr = page 0.
+    int const *paged_kv_first_page_buffer_ptr = nullptr) {
   constexpr int CONSUMER_WARPGROUP_SYNC_BARRIER_ID = 6;
   constexpr int ROTARY_SYNC_BARRIER_ID = 7;
   cutlass::arch::NamedBarrier wg_barrier(
@@ -121,7 +123,11 @@ __device__ __forceinline__ void multitoken_paged_attention_sm100_task_impl(
     // into the corresponding pages after that
     int const first_page_pos = paged_kv_indptr_buffer_ptr[request_id];
     int const last_page_pos = paged_kv_indptr_buffer_ptr[request_id + 1];
-    int const num_pages = last_page_pos - first_page_pos;
+    int const first_page =
+        (WINDOW_SIZE > 0 && paged_kv_first_page_buffer_ptr != nullptr)
+            ? paged_kv_first_page_buffer_ptr[request_id]
+            : 0;
+    int const num_pages = first_page + last_page_pos - first_page_pos;
     int const seq_len = (num_pages - 1) * PAGE_SIZE +
                         paged_kv_last_page_len_buffer_ptr[request_id] -
                         TAIL_OFFSET;
@@ -134,8 +140,10 @@ __device__ __forceinline__ void multitoken_paged_attention_sm100_task_impl(
             ? max(seq_len - num_tokens - WINDOW_SIZE + 1, 0) / KV_TILE_SIZE
             : 0;
 
-    // Page indices are read directly from global memory (L2-cached)
-    int const *page_indices = paged_kv_indices_buffer_ptr + first_page_pos;
+    // Page indices are read directly from global memory (L2-cached),
+    // indexed by absolute page number.
+    int const *page_indices =
+        paged_kv_indices_buffer_ptr + first_page_pos - first_page;
     wg_barrier.arrive_and_wait();
 
     T const *__restrict__ d_q =

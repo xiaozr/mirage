@@ -13,7 +13,7 @@ from typing import Optional, Tuple
 import torch
 
 from .kv_stream import KVSpec, _merge_identical_streams, _check_stream_names
-from .kv_cache import format_bytes, KVCache
+from .kv_cache import format_bytes, KVCache, resolve_max_tokens_per_request
 
 
 def build_kv_cache(streams, *,
@@ -22,6 +22,7 @@ def build_kv_cache(streams, *,
                    max_seq_length: Optional[int] = None,
                    max_num_batched_requests: int = 1,
                    max_num_batched_tokens: int = 1,
+                   max_tokens_per_request: Optional[int] = None,
                    device: str = "cuda",
                    verbose: bool = True,
                    **plan_kwargs) -> "KVCache":
@@ -30,7 +31,8 @@ def build_kv_cache(streams, *,
 
     Give exactly one of ``kv_budget`` (bytes) or ``max_num_pages``.
     ``max_seq_length`` is required with a budget; with an explicit page count
-    it only adds the one-request floor check.
+    it only adds the one-request floor check. ``max_tokens_per_request``
+    resolves as in PersistentKernel, so both size for the same per-step cap.
 
     The returned plan owns the pool: ``attach(mpk, layer)`` is the only way
     to a cache tensor. Several streams may cover one layer (DeepSeek-V4's
@@ -72,7 +74,8 @@ def build_kv_cache(streams, *,
     _resolve_pool_size(plan, kv_budget=kv_budget, max_num_pages=max_num_pages,
                        max_seq_length=max_seq_length,
                        max_num_batched_requests=max_num_batched_requests,
-                       max_num_batched_tokens=max_num_batched_tokens,
+                       max_tokens_per_request=resolve_max_tokens_per_request(
+                           max_tokens_per_request, max_num_batched_tokens),
                        device=_device_index(device), verbose=verbose)
     return plan._materialize(device=device)
 
@@ -124,7 +127,7 @@ def _resolve_pool_size(plan: "KVCache", *, kv_budget=None,
                        max_num_pages: Optional[int] = None,
                        max_seq_length: Optional[int] = None,
                        max_num_batched_requests: int = 1,
-                       max_num_batched_tokens: int = 1,
+                       max_tokens_per_request: int = 1,
                        device: int = 0, verbose: bool = True) -> int:
     """Page count to build the pool with: exactly one of ``kv_budget``/
     ``max_num_pages``. Without ``max_seq_length`` the floor check is
@@ -139,7 +142,7 @@ def _resolve_pool_size(plan: "KVCache", *, kv_budget=None,
         plan.pages_for_budget(resolve_kv_budget(kv_budget))   # budget check
         pages = plan.pages_needed(max_num_batched_requests,
                                   max_seq_length or 1,
-                                  max_num_batched_tokens)
+                                  max_tokens_per_request)
         source = f"budget {kv_budget} (no paged streams)"
     else:
         pages = plan.pages_for_budget(resolve_kv_budget(kv_budget))
@@ -147,7 +150,7 @@ def _resolve_pool_size(plan: "KVCache", *, kv_budget=None,
 
     if max_seq_length is not None:
         # Only one request is guaranteed to fit; more is a runtime choice.
-        floor = plan.pages_needed(1, max_seq_length, max_num_batched_tokens)
+        floor = plan.pages_needed(1, max_seq_length, max_tokens_per_request)
         if pages < floor:
             raise ValueError(
                 f"KV pool too small: {source} gives {pages} page(s), but "

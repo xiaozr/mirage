@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 
+import pytest
 import torch
 
 from mirage.mpk.models.gpt_oss.builder import (
@@ -14,6 +15,7 @@ from mirage.mpk.kvcache import (
     KVStream,
     KVUnificationError,
     pages_per_request,
+    resolve_max_tokens_per_request,
     plan_kv_groups,
     build_kv_cache,
 )
@@ -240,12 +242,24 @@ def test_pages_per_request_bounded_by_the_window():
     # A window holds the window plus its partial pages, and stops growing.
     assert pages_per_request(64, 128, 512) == 3
     assert pages_per_request(64, 128, 8192) == 3
-    # Pages are allocated for a batch's last token but recycled against its
-    # first, so a wide batch holds one more.
-    assert pages_per_request(64, 128, 512, max_num_batched_tokens=8) == 4
+    # Pages are allocated for a step's last token but recycled against its
+    # first, so a request taking several tokens per step holds one more.
+    assert pages_per_request(64, 128, 512, max_tokens_per_request=8) == 4
     # window=0 and a window bigger than the sequence recycles nothing.
     assert pages_per_request(64, 4096, 512) == 8
     assert pages_per_request(64, 0, 512, 8) == 8
+
+
+def test_resolve_max_tokens_per_request(monkeypatch):
+    monkeypatch.delenv("MPK_MAX_TOKENS_PER_REQUEST", raising=False)
+    assert resolve_max_tokens_per_request(None, 8) == 8      # whole batch
+    assert resolve_max_tokens_per_request(2, 8) == 2         # explicit
+    monkeypatch.setenv("MPK_MAX_TOKENS_PER_REQUEST", "4")
+    assert resolve_max_tokens_per_request(None, 8) == 4      # env var
+    assert resolve_max_tokens_per_request(2, 8) == 2         # explicit wins
+    for bad in (0, 9):
+        with pytest.raises(AssertionError):
+            resolve_max_tokens_per_request(bad, 8)
 
 
 def _twelve_slot_plan(block_size, windowed=False):
@@ -606,7 +620,7 @@ def test_build_meta_tensors():
     assert set(meta.keys()) == {
         f"paged_kv_{field}_buffer_{g}"
         for g in range(2)
-        for field in ("indptr", "indices", "last_page_len")
+        for field in ("indptr", "indices", "last_page_len", "first_page")
     } | {f"paged_kv_indices_snapshot_{g}" for g in range(2)}
     # The snapshot mirrors the index buffer -- online_pinned mode sizes
     # neither itself.
@@ -616,11 +630,11 @@ def test_build_meta_tensors():
     for g in range(2):
         assert meta[f"paged_kv_indptr_buffer_{g}"].shape == (5,)
         assert meta[f"paged_kv_last_page_len_buffer_{g}"].shape == (4,)
+        assert meta[f"paged_kv_first_page_buffer_{g}"].shape == (4,)
         assert meta[f"paged_kv_indptr_buffer_{g}"].dtype == torch.int32
         # span = max(pages, requests * ceil(seq/block)) = max(32, 4*1) = 32
         assert meta[f"paged_kv_indices_buffer_{g}"].shape == (32,)
-    # Span covers the whole sequence, not just the live pages, so a
-    # recycled slot keeps its place.
+    # Span covers the whole sequence, an upper bound on the live pages.
     meta = plan.build_meta_tensors(max_num_pages=8, max_num_batched_requests=2,
                                    max_seq_length=512, device="cpu")
     assert meta["paged_kv_indices_buffer_0"].shape[0] == 2 * (512 // 64)

@@ -175,6 +175,11 @@ __global__ void init_kernel(RuntimeConfig config) {
         config.paged_kv_indptr_buffer[g][i] = 0;
       }
     }
+    for (int i = 0; i < MPK_MAX_NUM_BATCHED_REQUESTS; i++) {
+      for (int g = 0; g < MPK_NUM_KV_GROUPS; g++) {
+        config.paged_kv_first_page_buffer[g][i] = 0;
+      }
+    }
     // Page manager
     *config.page_queue_head = 0;
     *config.page_queue_tail = MPK_MAX_NUM_PAGES;
@@ -288,6 +293,21 @@ __device__ __forceinline__ int
   return first_live_token / block_size;
 }
 
+// First page a request keeps in group g once its queries start at `step`.
+__device__ __forceinline__ int window_first_page(RuntimeConfig const &config,
+                                                 int g,
+                                                 int step,
+                                                 int first_page,
+                                                 int num_pages) {
+#ifdef MPK_SPEC_DECODE
+  return first_page;
+#else
+  int first_live = first_live_page(
+      step, config.kv_group_window_sizes[g], config.kv_group_block_sizes[g]);
+  return min(max(first_live, first_page), first_page + num_pages);
+#endif
+}
+
 #ifdef MODE_OFFLINE
 // TODO: parallelize this processing
 __device__ __forceinline__ bool
@@ -355,42 +375,31 @@ __device__ __forceinline__ bool
           int num_pg = config.paged_kv_indptr_buffer[g][i + 1] - kv_indptr_g;
           for (int j = 0; j < num_pg; j++) {
             int page_id = config.paged_kv_indices_buffer[g][kv_indptr_g + j];
-            // -1 marks a slot recycled mid-request; the id is already back
-            // in the queue.
-            if (page_id < 0) {
-              continue;
-            }
             MPK_KV_LOG(2, g, i, page_id);
             config.page_queue[page_queue_tail % MPK_MAX_NUM_PAGES] = page_id;
             page_queue_tail++;
           }
         }
-      }
-#ifndef MPK_SPEC_DECODE
-      else {
-        // Sliding window: return the pages this request can no longer read.
-        // The page-table span is kept and the slot poisoned with -1.
+      } else {
+        // Sliding window: free pages that left the window; Step 3 drops them.
         int new_step = step + step_advance;
         for (int g = 0; g < MPK_NUM_KV_GROUPS; g++) {
-          int bs = config.kv_group_block_sizes[g];
           int kv_indptr_g = config.paged_kv_indptr_buffer[g][i];
           int num_old_pages_g =
               config.paged_kv_indptr_buffer[g][i + 1] - kv_indptr_g;
-          int first_live =
-              first_live_page(new_step, config.kv_group_window_sizes[g], bs);
-          for (int j = 0; j < first_live && j < num_old_pages_g; j++) {
+          int first_page_g = config.paged_kv_first_page_buffer[g][i];
+          int num_dead_g =
+              window_first_page(
+                  config, g, new_step, first_page_g, num_old_pages_g) -
+              first_page_g;
+          for (int j = 0; j < num_dead_g; j++) {
             int page_id = config.paged_kv_indices_buffer[g][kv_indptr_g + j];
-            if (page_id < 0) {
-              continue; // recycled on an earlier step
-            }
             MPK_KV_LOG(2, g, i, page_id);
             config.page_queue[page_queue_tail % MPK_MAX_NUM_PAGES] = page_id;
             page_queue_tail++;
-            config.paged_kv_indices_buffer[g][kv_indptr_g + j] = -1;
           }
         }
       }
-#endif
     }
   }
 
@@ -441,25 +450,34 @@ __device__ __forceinline__ bool
         config.input_tokens[num_tokens + j] =
             config.tokens[request_id * MPK_MAX_SEQ_LENGTH + step + j];
       }
-      // Per-group page management
+      // Per-group page management: segment holds pages [first_page, end_page)
       for (int g = 0; g < MPK_NUM_KV_GROUPS; g++) {
         int bs = config.kv_group_block_sizes[g];
         int kv_indptr_g = config.paged_kv_indptr_buffer[g][i];
         int num_old_pages_g =
             config.paged_kv_indptr_buffer[g][i + 1] - kv_indptr_g;
+        int old_first_page_g = config.paged_kv_first_page_buffer[g][i];
+        int first_page_g = window_first_page(
+            config, g, step, old_first_page_g, num_old_pages_g);
+        int num_dead_g = first_page_g - old_first_page_g;
+        int old_end_page_g = old_first_page_g + num_old_pages_g;
+        int end_page_g = (step + num_new_tokens + bs - 1) / bs;
+        MPK_REQUIRE_PAGES_NOT_SHRINKING(g, old_end_page_g, end_page_g);
         config.paged_kv_indptr_buffer[g][num_reqs] = num_pages_g[g];
-        int num_new_pages_g = (step + num_new_tokens + bs - 1) / bs;
-        MPK_REQUIRE_PAGES_NOT_SHRINKING(g, num_old_pages_g, num_new_pages_g);
+        config.paged_kv_first_page_buffer[g][num_reqs] = first_page_g;
         {
           int _lpl = (step + num_new_tokens) % bs;
           config.paged_kv_last_page_len_buffer[g][num_reqs] =
               (_lpl == 0) ? bs : _lpl;
         }
-        for (int j = 0; j < num_old_pages_g; j++) {
+        int num_kept_g = num_old_pages_g - num_dead_g;
+        for (int j = 0; j < num_kept_g; j++) {
           config.paged_kv_indices_buffer[g][num_pages_g[g] + j] =
-              config.paged_kv_indices_snapshot[g][kv_indptr_g + j];
+              config.paged_kv_indices_snapshot[g][kv_indptr_g + num_dead_g +
+                                                  j];
         }
-        for (int j = num_old_pages_g; j < num_new_pages_g; j++) {
+        int num_live_g = end_page_g - first_page_g;
+        for (int j = num_kept_g; j < num_live_g; j++) {
           MPK_REQUIRE_FREE_PAGE(page_queue_head, page_queue_tail);
           MPK_KV_LOG(1,
                      g,
@@ -469,7 +487,7 @@ __device__ __forceinline__ bool
               config.page_queue[page_queue_head % MPK_MAX_NUM_PAGES];
           page_queue_head++;
         }
-        num_pages_g[g] += num_new_pages_g;
+        num_pages_g[g] += num_live_g;
       }
       num_tokens += num_new_tokens;
       num_reqs++;
@@ -500,6 +518,7 @@ __device__ __forceinline__ bool
     for (int g = 0; g < MPK_NUM_KV_GROUPS; g++) {
       int bs = config.kv_group_block_sizes[g];
       config.paged_kv_indptr_buffer[g][num_reqs] = num_pages_g[g];
+      config.paged_kv_first_page_buffer[g][num_reqs] = 0;
       int num_new_pages_g = (num_new_tokens + bs - 1) / bs;
       {
         int _lpl = num_new_tokens % bs;
@@ -689,41 +708,32 @@ __device__ __forceinline__ bool
         int kv_indptr_g = config.paged_kv_indptr_buffer[g][i];
         int num_pg = config.paged_kv_indptr_buffer[g][i + 1] - kv_indptr_g;
         for (int j = 0; j < num_pg; j++) {
-          int page_id = config.paged_kv_indices_buffer[g][kv_indptr_g + j];
-          // -1 marks a slot recycled mid-request; the id is already back
-          // in the queue.
-          if (page_id < 0) {
-            continue;
-          }
-          config.page_queue[page_queue_tail % MPK_MAX_NUM_PAGES] = page_id;
+          config.page_queue[page_queue_tail % MPK_MAX_NUM_PAGES] =
+              config.paged_kv_indices_buffer[g][kv_indptr_g + j];
           page_queue_tail++;
         }
       }
-    }
-#ifndef MPK_SPEC_DECODE
-    else {
-      // Sliding window: return the pages this request can no longer read.
-      // The page-table span is kept and the slot poisoned with -1.
+    } else {
+      // Sliding window: free pages that left the window; Step 3 drops them.
       int new_step = step + num_tokens;
       for (int g = 0; g < MPK_NUM_KV_GROUPS; g++) {
-        int bs = config.kv_group_block_sizes[g];
         int kv_indptr_g = config.paged_kv_indptr_buffer[g][i];
         int num_old_pages_g =
             config.paged_kv_indptr_buffer[g][i + 1] - kv_indptr_g;
-        int first_live =
-            first_live_page(new_step, config.kv_group_window_sizes[g], bs);
-        for (int j = 0; j < first_live && j < num_old_pages_g; j++) {
-          int page_id = config.paged_kv_indices_buffer[g][kv_indptr_g + j];
-          if (page_id < 0) {
-            continue; // already recycled on an earlier step
-          }
-          config.page_queue[page_queue_tail % MPK_MAX_NUM_PAGES] = page_id;
+        int first_page_g = config.paged_kv_first_page_buffer[g][i];
+        int num_dead_g = window_first_page(config,
+                                           g,
+                                           new_step,
+                                           first_page_g,
+                                           num_old_pages_g) -
+                         first_page_g;
+        for (int j = 0; j < num_dead_g; j++) {
+          config.page_queue[page_queue_tail % MPK_MAX_NUM_PAGES] =
+              config.paged_kv_indices_buffer[g][kv_indptr_g + j];
           page_queue_tail++;
-          config.paged_kv_indices_buffer[g][kv_indptr_g + j] = -1;
         }
       }
     }
-#endif
   }
 
   // ── Step 2: snapshot current kv_indices per group to shared memory ─────────
@@ -771,25 +781,33 @@ __device__ __forceinline__ bool
       int kv_indptr_g = config.paged_kv_indptr_buffer[g][i];
       int num_old_pages_g =
           config.paged_kv_indptr_buffer[g][i + 1] - kv_indptr_g;
+      int old_first_page_g = config.paged_kv_first_page_buffer[g][i];
+      int first_page_g = window_first_page(
+          config, g, step, old_first_page_g, num_old_pages_g);
+      int num_dead_g = first_page_g - old_first_page_g;
+      int old_end_page_g = old_first_page_g + num_old_pages_g;
+      int end_page_g = (step + num_new_tokens + bs - 1) / bs;
+      MPK_REQUIRE_PAGES_NOT_SHRINKING(g, old_end_page_g, end_page_g);
       config.paged_kv_indptr_buffer[g][num_reqs] = num_pages_g[g];
-      int num_new_pages_g = (step + num_new_tokens + bs - 1) / bs;
-      MPK_REQUIRE_PAGES_NOT_SHRINKING(g, num_old_pages_g, num_new_pages_g);
+      config.paged_kv_first_page_buffer[g][num_reqs] = first_page_g;
       {
         int _lpl = (step + num_new_tokens) % bs;
         config.paged_kv_last_page_len_buffer[g][num_reqs] =
             (_lpl == 0) ? bs : _lpl;
       }
-      for (int j = 0; j < num_old_pages_g; j++) {
+      int num_kept_g = num_old_pages_g - num_dead_g;
+      for (int j = 0; j < num_kept_g; j++) {
         config.paged_kv_indices_buffer[g][num_pages_g[g] + j] =
-            smem_kv_indices[g][kv_indptr_g + j];
+            smem_kv_indices[g][kv_indptr_g + num_dead_g + j];
       }
-      for (int j = num_old_pages_g; j < num_new_pages_g; j++) {
+      int num_live_g = end_page_g - first_page_g;
+      for (int j = num_kept_g; j < num_live_g; j++) {
         MPK_REQUIRE_FREE_PAGE(page_queue_head, page_queue_tail);
         config.paged_kv_indices_buffer[g][num_pages_g[g] + j] =
             config.page_queue[page_queue_head % MPK_MAX_NUM_PAGES];
         page_queue_head++;
       }
-      num_pages_g[g] += num_new_pages_g;
+      num_pages_g[g] += num_live_g;
     }
 
     num_tokens += num_new_tokens;
@@ -849,6 +867,7 @@ __device__ __forceinline__ bool
     for (int g = 0; g < MPK_NUM_KV_GROUPS; g++) {
       int bs = config.kv_group_block_sizes[g];
       config.paged_kv_indptr_buffer[g][num_reqs] = num_pages_g[g];
+      config.paged_kv_first_page_buffer[g][num_reqs] = 0;
       int num_new_pages_g = (initial_step + num_new_tokens + bs - 1) / bs;
       {
         int _lpl = (initial_step + num_new_tokens) % bs;
@@ -1649,6 +1668,7 @@ static std::map<std::string, void *> global_model_tensors;
 // meta_tensors[8]: paged_kv_indices_buffer
 // meta_tensors[9]: paged_kv_last_page_len_buffer
 // meta_tensors[10]: paged_kv_indices_snapshot
+// meta_tensors[11]: paged_kv_first_page_buffer
 // MODE_ONLINE_PINNED only (indices 11..22):
 // meta_tensors[11]: pinned_req_ready
 // meta_tensors[12]: pinned_req_request_id
@@ -1695,11 +1715,11 @@ extern "C" void
     global_model_tensors[model_tensor_names[i]] = model_tensor_ptrs[i];
   }
   // meta_tensors[0..6] are always required.
-  // meta_tensors[7 .. 7+MPK_NUM_KV_GROUPS*4-1]: per-group KV buffers,
-  //   interleaved as [indptr, indices, last_page_len, snapshot] × G groups.
-  // meta_tensors[7+G*4 .. +11]: pinned ring pointers (MODE_ONLINE_PINNED only,
+  // meta_tensors[7 .. 7+MPK_NUM_KV_GROUPS*5-1]: per-group KV buffers,
+  //   [indptr, indices, last_page_len, snapshot, first_page] × G groups.
+  // meta_tensors[7+G*5 .. +11]: pinned ring pointers (MODE_ONLINE_PINNED only,
   //   passed as CPU-side void* from Python's pinned tensors)
-  size_t expected_num_meta = 7 + MPK_NUM_KV_GROUPS * 4;
+  size_t expected_num_meta = 7 + MPK_NUM_KV_GROUPS * 5;
 #if defined(MODE_ONLINE_PINNED)
   expected_num_meta += 12;
 #endif
@@ -1720,7 +1740,7 @@ extern "C" void
   assert(kv_group_block_sizes.size() == (size_t)MPK_NUM_KV_GROUPS);
   assert(kv_group_window_sizes.size() == (size_t)MPK_NUM_KV_GROUPS);
   for (int g = 0; g < MPK_NUM_KV_GROUPS; g++) {
-    int base = 7 + g * 4;
+    int base = 7 + g * 5;
     global_runtime_config.paged_kv_indptr_buffer[g] =
         static_cast<int *>(meta_tensors[base + 0]);
     global_runtime_config.paged_kv_indices_buffer[g] =
@@ -1729,6 +1749,8 @@ extern "C" void
         static_cast<int *>(meta_tensors[base + 2]);
     global_runtime_config.paged_kv_indices_snapshot[g] =
         static_cast<int *>(meta_tensors[base + 3]);
+    global_runtime_config.paged_kv_first_page_buffer[g] =
+        static_cast<int *>(meta_tensors[base + 4]);
     global_runtime_config.kv_group_block_sizes[g] = kv_group_block_sizes[g];
     global_runtime_config.kv_group_window_sizes[g] = kv_group_window_sizes[g];
   }
@@ -1736,9 +1758,9 @@ extern "C" void
       kv_worst_case_pages_per_request;
 #if defined(MODE_ONLINE_PINNED)
   {
-    // Group buffers occupy [7, 7 + 4*MPK_NUM_KV_GROUPS); the pinned-ring
+    // Group buffers occupy [7, 7 + 5*MPK_NUM_KV_GROUPS); the pinned-ring
     // buffers start right after, so their base floats with the group count.
-    int pbase = 7 + MPK_NUM_KV_GROUPS * 4;
+    int pbase = 7 + MPK_NUM_KV_GROUPS * 5;
     global_runtime_config.pinned_req_ready =
         static_cast<int32_t volatile *>(meta_tensors[pbase + 0]);
     global_runtime_config.pinned_req_request_id =

@@ -10,6 +10,7 @@ Owns the pool once materialized; ``attach(mpk, layer)`` is the only way to a
 cache tensor. See ``kv_planner.py`` for how a KVCache gets built.
 """
 
+import os
 from dataclasses import dataclass
 from functools import reduce
 from typing import Optional, Tuple
@@ -58,12 +59,25 @@ class KVGroupConfig:
     window_size: int = 0
 
 
+def resolve_max_tokens_per_request(max_tokens_per_request: Optional[int],
+                                   max_num_batched_tokens: int) -> int:
+    """Most query rows one request takes per step: the argument, else the
+    MPK_MAX_TOKENS_PER_REQUEST env var, else the whole batch."""
+    if max_tokens_per_request is None:
+        env = os.environ.get("MPK_MAX_TOKENS_PER_REQUEST")
+        max_tokens_per_request = int(env) if env else max_num_batched_tokens
+    assert 1 <= max_tokens_per_request <= max_num_batched_tokens, (
+        f"max_tokens_per_request={max_tokens_per_request} must be in "
+        f"[1, max_num_batched_tokens={max_num_batched_tokens}]")
+    return max_tokens_per_request
+
+
 def pages_per_request(block_size: int, window_size: int, max_seq_length: int,
-                      max_num_batched_tokens: int = 1) -> int:
+                      max_tokens_per_request: int = 1) -> int:
     """Worst-case pages one request holds in a group at any single step.
 
-    Pages are counted as allocated for the batch's LAST token and recycled
-    against its FIRST. A batch holds up to ``max_num_batched_tokens`` extra."""
+    Pages are counted as allocated for the step's LAST token and recycled
+    against its FIRST; a request adds up to ``max_tokens_per_request``."""
     worst = 0
     for boundary in range(0, max_seq_length, block_size):
         for pos in (boundary, min(boundary + block_size - 1,
@@ -71,7 +85,7 @@ def pages_per_request(block_size: int, window_size: int, max_seq_length: int,
             span = (pos + 1 + block_size - 1) // block_size
             freed = 0
             if window_size > 0:
-                step = max(pos + 1 - max_num_batched_tokens, 0)
+                step = max(pos + 1 - max_tokens_per_request, 0)
                 live_from = max(step - window_size + 1, 0)
                 freed = ((live_from // KV_WINDOW_TILE) * KV_WINDOW_TILE
                          // block_size)
@@ -168,24 +182,24 @@ class KVCache:
         return num_pages * self.page_id_bytes + self.flat_bytes
 
     def pages_needed(self, max_num_batched_requests: int, max_seq_length: int,
-                     max_num_batched_tokens: int = 1) -> int:
+                     max_tokens_per_request: int = 1) -> int:
         """Floor: page ids the batch holds at once, worst case. Assumes
         windowed groups recycle (spec-decode does not); The authoritative
         check is at ``PersistentKernel._check_kv_capacity``."""
         return max_num_batched_requests * sum(
             pages_per_request(g.block_size, g.window_size, max_seq_length,
-                              max_num_batched_tokens)
+                              max_tokens_per_request)
             for g in self.groups)
 
     def build_meta_tensors(self, *, max_seq_length: int,
                            max_num_pages: Optional[int] = None,
                            max_num_batched_requests: int = 1,
                            dtype=torch.int32, device: str = "cuda"):
-        """Page-table buffers (indptr / indices / last_page_len) per group,
-        for PersistentKernel's meta_tensors.
+        """Page-table buffers (indptr / indices / last_page_len / first_page)
+        per group, for PersistentKernel's meta_tensors.
 
-        Indices are indexed by absolute page number; a recycled slot keeps
-        -1, so the span follows max_seq_length, not the live page count.
+        A sliding window drops pages from a segment's front; first_page is
+        the absolute page the segment starts at.
         """
         max_num_pages = self._pool_pages(max_num_pages)
         out = {}
@@ -203,6 +217,8 @@ class KVCache:
             # online_pinned mode allocates nothing of its own.
             out[f"paged_kv_indices_snapshot_{g_id}"] = torch.zeros(
                 span, dtype=dtype, device=device)
+            out[f"paged_kv_first_page_buffer_{g_id}"] = torch.zeros(
+                max_num_batched_requests, dtype=dtype, device=device)
         return out
 
     # ── explaining the plan ───────────────────────────────────────────────
