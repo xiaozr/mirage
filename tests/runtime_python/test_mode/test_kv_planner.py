@@ -411,6 +411,20 @@ def test_bounded_spec_holds_exactly_one_page_per_request():
         assert pages_per_request(g.block_size, g.window_size, seq_len) == 1
 
 
+def test_bounded_spec_is_one_page_without_a_large_compress_ratio():
+    """Regression: block_size used to be compress_ratio, so a bounded state
+    declared with the default ratio of 1 took one page per token."""
+    bounded = KVSpec("state", per_entry_bytes=8192, layer_ids=(0,),
+                     bounded=True)
+    attn = KVSpec("attn", per_entry_bytes=128, layer_ids=(1,))
+    for kwargs in ({"target_page_bytes": 8192}, {"block_size": 64}):
+        plan = plan_kv_groups([bounded, attn], **kwargs)
+        g = next(g for g in plan.groups if g.stream_name == "state")
+        assert g.entries_per_page == 1
+        for seq_len in (1, 64, 65, 131072):
+            assert pages_per_request(g.block_size, g.window_size, seq_len) == 1
+
+
 def test_bounded_and_window_are_exclusive():
     """Checked at both entry points: raw KVSpec and KVStream._spec()."""
     with _raises(AssertionError):

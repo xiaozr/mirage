@@ -95,6 +95,11 @@ class KVUnificationError(ValueError):
     without a separate except clause."""
 
 
+# A bounded group's block_size: more tokens than any request holds, so the
+# runtime's ceil(tokens / block_size) gives every request exactly one page.
+BOUNDED_BLOCK_SIZE = 1 << 24
+
+
 def default_kv_tile(target_cc: Optional[int] = None) -> int:
     """KV tile to assume for a spec that declares none."""
     if target_cc is None:
@@ -148,6 +153,10 @@ def _resolve_pool_size(plan: "KVCache", *, kv_budget=None,
         pages = plan.pages_for_budget(resolve_kv_budget(kv_budget))
         source = f"budget {kv_budget}"
 
+    if max_seq_length is not None and max_seq_length > BOUNDED_BLOCK_SIZE:
+        raise ValueError(
+            f"max_seq_length {max_seq_length} exceeds BOUNDED_BLOCK_SIZE "
+            f"{BOUNDED_BLOCK_SIZE}: a bounded group would need a second page")
     if max_seq_length is not None:
         # Only one request is guaranteed to fit; more is a runtime choice.
         floor = plan.pages_needed(1, max_seq_length, max_tokens_per_request)
@@ -292,7 +301,7 @@ def _unify_to_page_size(spec: KVSpec, native: Tuple[int, int],
             raise KVUnificationError(
                 f"spec '{spec.name}': a bounded state needs {native_bytes} B "
                 f"but the shared page is only {target_page_bytes} B")
-        return spec.compress_ratio, 1, target_page_bytes - native_bytes
+        return BOUNDED_BLOCK_SIZE, 1, target_page_bytes - native_bytes
     if target_page_bytes % native_bytes == 0:
         entries = native_entries * (target_page_bytes // native_bytes)
         padding = 0
@@ -313,7 +322,7 @@ def _pack_to_page_size(spec: KVSpec, target_page_bytes: int, tile: int):
                 f"spec '{spec.name}': a bounded state needs "
                 f"{spec.per_entry_bytes} B but the shared page is only "
                 f"{target_page_bytes} B")
-        return (spec.compress_ratio, 1,
+        return (BOUNDED_BLOCK_SIZE, 1,
                target_page_bytes - spec.per_entry_bytes)
     # Entries must land on a tile boundary once converted back to tokens.
     entries_per_tile = max(tile // spec.compress_ratio, 1)
