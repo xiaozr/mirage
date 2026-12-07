@@ -237,7 +237,7 @@ if __name__ == "__main__":
     # Exactly one cache exists and the model holds it.
     kv_plan = model.model.kv_plan
     if args.use_mirage:
-        print(kv_plan.describe(args.max_seq_length))
+        print(kv_plan.describe())
 
     total_num_requests = 1 if not args.use_mirage else args.max_num_batched_requests
     # get all model weight tensors
@@ -335,9 +335,6 @@ if __name__ == "__main__":
         # Create auxiliary buffers for paged (with kv_plan builder) KV and QO
         qo_indptr_buffer = torch.empty(
             args.max_num_batched_requests + 1, dtype=torch.int32, device="cuda")
-        kv_meta_tensors = kv_plan.build_meta_tensors(
-            max_num_batched_requests=args.max_num_batched_requests,
-            max_seq_length=args.max_seq_length)
         mpk = mi.PersistentKernel(
             mode="offline",
             world_size=world_size,
@@ -358,7 +355,6 @@ if __name__ == "__main__":
                 "num_new_tokens": num_new_tokens,
                 "prompt_lengths": prompt_lengths,
                 "qo_indptr_buffer": qo_indptr_buffer,
-                **kv_meta_tensors,
             },
             profiler_tensor=profiler_tensor,
             trace_name=args.trace_name,

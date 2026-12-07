@@ -83,8 +83,6 @@ def main():
     params["meta_tensors"] = {
         "prompt_lengths": torch.tensor([NUM_TOKENS], dtype=torch.int32,
                                        device=device),
-        **plan.build_meta_tensors(max_num_batched_requests=1,
-                                  max_seq_length=MAX_SEQ_LENGTH),
     }
     pk = PersistentKernel(**params)
 
@@ -121,7 +119,7 @@ def main():
             window_size=window_size,
             group_id=kv["group_id"],
         )
-        cases.append((window_size, qkv, plan.views(group_id)[slot]["k"], out))
+        cases.append((window_size, qkv, plan._views[group_id][slot]["k"], out))
 
     print("Compiling test kernel...")
     pk.compile(output_dir=os.path.dirname(os.path.abspath(__file__)))

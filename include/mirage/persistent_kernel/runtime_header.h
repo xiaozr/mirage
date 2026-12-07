@@ -441,33 +441,23 @@ struct RuntimeConfig {
 #ifndef MPK_KV_WINDOW_TILE
 #define MPK_KV_WINDOW_TILE 64
 #endif
-  int *paged_kv_indptr_buffer[MPK_NUM_KV_GROUPS];    // Metadata for LLM serving
-                                                     // (paged attention)
-  int *paged_kv_indices_buffer[MPK_NUM_KV_GROUPS];   // Metadata for LLM serving
-                                                     // (paged attention)
-  // Live pages per batch slot. Slot i of group g owns the fixed region
-  // [i * kv_group_slot_capacity[g], (i + 1) * kv_group_slot_capacity[g]) of
-  // paged_kv_indices_buffer[g]; absolute page p sits at region start + p.
-  // paged_kv_indptr_buffer[g][i] points at the first LIVE entry (region
-  // start + first_page), so a segment is
-  // [indptr[i], indptr[i] + num_pages[i]). nullptr in modes whose caller
-  // fills a dense CSR table instead (segment ends at indptr[i + 1]).
+  int *paged_kv_indptr_buffer[MPK_NUM_KV_GROUPS];  // Metadata for LLM serving
+                                                   // (paged attention)
+  int *paged_kv_indices_buffer[MPK_NUM_KV_GROUPS]; // Metadata for LLM serving
+                                                   // (paged attention)
+  // Live pages per batch slot; nullptr with a dense CSR table.
   int *paged_kv_num_pages_buffer[MPK_NUM_KV_GROUPS];
   int *paged_kv_last_page_len_buffer[MPK_NUM_KV_GROUPS]; // Metadata for LLM
                                                          // serving
-  // Absolute page number of the first entry in a request's segment. Nonzero
-  // only for a SWA group.
+  // Absolute page of a segment's first entry; nonzero only with a window.
   int *paged_kv_first_page_buffer[MPK_NUM_KV_GROUPS];
-  int kv_group_block_sizes[MPK_NUM_KV_GROUPS];           // Set at init, used by
-                                                         // prepare_next_batch
+  int kv_group_block_sizes[MPK_NUM_KV_GROUPS]; // Set at init, used by
+                                               // prepare_next_batch
   // Sliding-window length in tokens per group, 0 = full attention.
   int kv_group_window_sizes[MPK_NUM_KV_GROUPS];
-  // Index-buffer entries reserved per batch slot (see
-  // paged_kv_num_pages_buffer).
+  // Index-buffer entries each batch slot owns.
   int kv_group_slot_capacity[MPK_NUM_KV_GROUPS];
-  // Pages one request needs at max_seq_length, summed over every group.
-  // The admission gate keeps num_reqs * this <= MPK_MAX_NUM_PAGES so an
-  // admitted request can never be starved of pages later.
+  // Pages one request needs at max_seq_length, over all groups.
   int kv_worst_case_pages_per_request;
 #ifdef MPK_KV_EVENT_LOG
   // Allocator event debug log: [0] = record count, then 4-int records

@@ -82,7 +82,6 @@ class MPKMetadata:
         if self.weight_from_model:
             assert (self.model_name is not None) or (self.model_path is not None), "model_name or model_path is required when weight_from_model is True"
         else:
-            # No kvcache check, as the plan owns the caches.
             assert self.model_config.state_dict is not None, "state_dict is required when weight_from_model is False"
             
     def info_as_string(self):
@@ -246,11 +245,7 @@ class MPK:
             "pinned_inbox_tokens":     args.pinned_inbox_tokens,
             "pinned_rid_at_row":       args.pinned_rid_at_row,
         }
-        # The plan supplies kv_groups and the page-table meta tensors.
         self.kv_plan = self._build_kv_plan(args)
-        meta_tensors.update(self.kv_plan.build_meta_tensors(
-            max_seq_length=self.max_seq_length,
-            max_num_batched_requests=args.max_num_batched_requests))
 
         self.persistent_kernel = PersistentKernel(
             mode=args.mode,
@@ -288,40 +283,18 @@ class MPK:
         self.is_compiled = False
         
     def _build_kv_plan(self, args):
-        """The registered builder's KV streams, planned and allocated."""
         from .kvcache import build_kv_cache
-        from .models.graph_builder import GraphBuilder
-
-        if args.model_name is None:
-            raise ValueError(
-                "A model_name is needed to find the builder that declares the "
-                "KV streams.")
         builder_cls = get_builder(args.model_name)
-        streams_fn = getattr(builder_cls, "kv_streams", None)
-        if streams_fn is None or streams_fn is GraphBuilder.kv_streams:
-            raise NotImplementedError(
-                f"{builder_cls.__name__} ({args.model_name}) does not declare "
-                f"its KV streams.")
         config = builder_cls.load_config(args.model_name, args.model_path)
-        streams = streams_fn(config, self.world_size)
-        if streams is None:
-            raise NotImplementedError(
-                f"{builder_cls.__name__}.kv_streams() returned None.")
-        # page_size is the plan-wide page size every stream is fit against.
-        # MPKMetadata.page_size defaults to 0, in which case build_kv_cache's
-        # own default (64) applies.
-        block_size_kwargs = (
-            {"block_size": args.page_size} if args.page_size else {})
         return build_kv_cache(
-            streams,
+            builder_cls.kv_streams(config, self.world_size),
             kv_budget=args.kv_budget,
-            max_num_pages=(None if args.kv_budget is not None
-                           else args.max_num_pages),
+            max_num_pages=None if args.kv_budget else args.max_num_pages,
             max_seq_length=self.max_seq_length,
             max_num_batched_requests=args.max_num_batched_requests,
             max_num_batched_tokens=self.max_num_batched_tokens,
             verbose=False,
-            **block_size_kwargs)
+            **({"block_size": args.page_size} if args.page_size else {}))
 
     def init_mpi(self):
         try:
@@ -362,7 +335,7 @@ class MPK:
         if self.qo_indptr_buffer is None:
             print(f"Compensating qo indptr buffer tensor")
             self.qo_indptr_buffer = torch.empty(
-                self.total_num_requests + 1, dtype=torch.int32, device="cuda")
+                self.max_num_batched_requests + 1, dtype=torch.int32, device="cuda")
  
     def get_tensors(self):
         """

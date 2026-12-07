@@ -98,9 +98,6 @@ if __name__ == "__main__":
                                          dtype=torch.int32, device="cuda"),
             "qo_indptr_buffer": torch.empty(args.max_num_batched_requests + 1,
                                             dtype=torch.int32, device="cuda"),
-            **kv_plan.build_meta_tensors(
-                max_num_batched_requests=args.max_num_batched_requests,
-                max_seq_length=seq_len),
         }
 
         num_workers, num_schedulers = mi.get_configurations_from_gpu(0)

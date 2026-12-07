@@ -60,9 +60,8 @@ __global__ void
                                                      HEAD_DIM,
                                                      MAX_SEQ_LEN,
                                                      PAGE_SIZE,
-                                                     // packed cache, page
-                                                     // stride = PAGE_SIZE.
-                                                     PAGE_SIZE,
+                                                     PAGE_SIZE *
+                                                         KV_CACHE_STRIDE,
                                                      0,
                                                      0,
                                                      MAX_TOKENS,

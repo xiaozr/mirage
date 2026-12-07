@@ -16,9 +16,6 @@
 #include "mirage/kernel/operator.h"
 #include "mirage/transpiler/utils.h"
 
-#include <stdexcept>
-#include <string>
-
 namespace mirage {
 namespace runtime {
 
@@ -604,25 +601,20 @@ int TaskRegister::register_paged_attention_task(
   // params[9]: qk-norm eps as float bits (must be the 1e-6f this emits)
   // params[10]: window_size   (must be 0 — sm100-only)
   // params[11]: has_sink      (must be 0 — sm100-only)
-  // params[12]: group_id      (which KV group's page table this layer reads)
+  // params[12]: group_id
   // params[13]: page_stride   (elements between pages)
-  //
-  // Checked with a throw, not an assert: the Release build is -DNDEBUG.
+  // A throw, not an assert: the Release build is -DNDEBUG.
   if (params.size() != 14) {
-    throw std::runtime_error("paged_attention expects 14 params, got " +
-                             std::to_string(params.size()));
+    throw std::runtime_error("paged_attention expects 14 params");
   }
   assert(params[6] == 0 && params[7] == 0);
   assert(params[8] == 0 && "partial RoPE is not supported here");
   assert(params[10] == 0 && "sliding window is not supported here");
   assert(params[11] == 0 && "attention sinks are not supported here");
-  // The kernel call below hardcodes 1e-6f, so a caller asking for anything
-  // else would be silently ignored.
   int default_eps_bits;
   float default_eps = 1e-6f;
   memcpy(&default_eps_bits, &default_eps, sizeof(float));
-  assert(params[9] == default_eps_bits &&
-         "a custom qk-norm eps is not supported here");
+  assert(params[9] == default_eps_bits && "the kernel hardcodes eps 1e-6");
   int group_id = params[12];
   int page_stride = params[13];
   std::vector<tb::TBInputOp *> input_ops;
@@ -1353,14 +1345,10 @@ int TaskRegister::register_paged_attention_hopper_task(
   // params[9]: qk-norm eps as float bits
   // params[10]: window_size   (sm100-only, must be 0 here)
   // params[11]: has_sink      (sm100-only, must be 0 here)
-  // params[12]: group_id      (which KV group's page table this layer reads)
+  // params[12]: group_id
   // params[13]: page_stride   (elements between pages)
-  //
-  // Positions match the sm100 variant: Python emits one packing for every
-  // target_cc, so a field keeps its index even where it is unsupported.
   if (params.size() != 14) {
-    throw std::runtime_error("paged_attention_hopper expects 14 params, got " +
-                             std::to_string(params.size()));
+    throw std::runtime_error("paged_attention_hopper expects 14 params");
   }
   assert(params[6] == 0 && params[7] == 0 &&
          "q_len_override/tail_offset are not supported on Hopper");
@@ -1518,7 +1506,6 @@ int TaskRegister::register_paged_attention_hopper_task(
   //        "0][0]));");
 
   int rotary_dim = params[8] > 0 ? params[8] : head_dim;
-  // The emitter packs the bits of 1e-6f when the caller did not set one.
   float qk_eps;
   memcpy(&qk_eps, &params[9], sizeof(float));
   code.e("kernel::multitoken_paged_attention_hopper_impl<bfloat16, $, $, $, $, "
@@ -1558,7 +1545,7 @@ int TaskRegister::register_paged_attention_hopper_task(
   code.e("    task_desc->input_ptrs[0],");
   code.e("    task_desc->output_ptrs[0],");
   code.e("    nullptr,"); // lse, not used for non-split KV tasks
-  code.e("    0,");      // kv_idx, not used for non-split KV tasks
+  code.e("    0,");       // kv_idx, not used for non-split KV tasks
   code.e("    runtime_config.paged_kv_num_pages_buffer[$]);", group_id);
 
   return register_task_variant(TASK_PAGED_ATTENTION_HOPPER, code.to_string());
@@ -2353,12 +2340,11 @@ int TaskRegister::register_paged_attention_sm100_task(
   // params[9]: qk-norm eps as float bits
   // params[10]: window_size   (0 = full causal)
   // params[11]: has_sink      (1 = an 8th input holds the per-head sinks)
-  // params[12]: group_id      (which KV group's page table this layer reads)
+  // params[12]: group_id
   // params[13]: page_stride   (elements between pages)
   // params[14]: max_tokens_per_request (rows the per-CTA buffers hold)
   if (params.size() != 15) {
-    throw std::runtime_error("paged_attention_sm100 expects 15 params, got " +
-                             std::to_string(params.size()));
+    throw std::runtime_error("paged_attention_sm100 expects 15 params");
   }
   int group_id = params[12];
   int page_stride = params[13];
@@ -2390,16 +2376,14 @@ int TaskRegister::register_paged_attention_sm100_task(
   int q_len_override = params[6];
   int tail_offset = params[7];
   int rotary_dim = params[8] > 0 ? params[8] : head_dim;
-
   float qk_eps;
   memcpy(&qk_eps, &params[9], sizeof(float));
   int window_size = params[10];
-  // A request never holds more query rows than this, so the task only needs
-  // buffers for that many. The scheduler enforces the same cap.
-  int const max_tokens_per_request = params[14];
-  assert(max_tokens_per_request > 0 && max_tokens_per_request <= max_tokens);
-  assert(q_len_override <= max_tokens_per_request);
-  max_tokens = max_tokens_per_request;
+  // A request never holds more query rows than this, so the per-CTA buffers
+  // only need that many.
+  assert(params[14] > 0 && params[14] <= max_tokens);
+  assert(q_len_override <= params[14]);
+  max_tokens = params[14];
   // Assert that k_cache has the same head_dim
   assert(input_ops[1]->output_tensors[0].num_dims == 4);
   assert(head_dim == input_ops[1]->output_tensors[0].dim[3]);
@@ -4165,10 +4149,9 @@ int TaskRegister::register_mla_decode_sm100_task(
   }
   code.e("  int fp_ = runtime_config.paged_kv_indptr_buffer[$][bi_];",
          group_id);
-  code.e("  int lp_ = runtime_config.paged_kv_num_pages_buffer[$] != nullptr "
-         "? fp_ + runtime_config.paged_kv_num_pages_buffer[$][bi_] "
-         ": runtime_config.paged_kv_indptr_buffer[$][bi_ + 1];",
-         group_id,
+  code.e("  int lp_ = kernel::kv_segment_end("
+         "runtime_config.paged_kv_indptr_buffer[$], "
+         "runtime_config.paged_kv_num_pages_buffer[$], bi_);",
          group_id,
          group_id);
   code.e("  int kv_len_ = (lp_ - fp_ - 1) * "
@@ -4338,10 +4321,9 @@ int TaskRegister::register_mla_prefill_sm100_task(
   code.e("  int qo_fp_ = runtime_config.qo_indptr_buffer[bi_];");
   code.e("  int fp_ = runtime_config.paged_kv_indptr_buffer[$][bi_];",
          group_id);
-  code.e("  int lp_ = runtime_config.paged_kv_num_pages_buffer[$] != nullptr "
-         "? fp_ + runtime_config.paged_kv_num_pages_buffer[$][bi_] "
-         ": runtime_config.paged_kv_indptr_buffer[$][bi_ + 1];",
-         group_id,
+  code.e("  int lp_ = kernel::kv_segment_end("
+         "runtime_config.paged_kv_indptr_buffer[$], "
+         "runtime_config.paged_kv_num_pages_buffer[$], bi_);",
          group_id,
          group_id);
   code.e("  int S_ = (lp_ - fp_ - 1) * "
@@ -4449,10 +4431,9 @@ int TaskRegister::register_mla_mtp_decode_sm100_task(
   code.e("  int bi_ = task_desc->task_metadata.merge_task_offset;");
   code.e("  int fp_ = runtime_config.paged_kv_indptr_buffer[$][bi_];",
          group_id);
-  code.e("  int lp_ = runtime_config.paged_kv_num_pages_buffer[$] != nullptr "
-         "? fp_ + runtime_config.paged_kv_num_pages_buffer[$][bi_] "
-         ": runtime_config.paged_kv_indptr_buffer[$][bi_ + 1];",
-         group_id,
+  code.e("  int lp_ = kernel::kv_segment_end("
+         "runtime_config.paged_kv_indptr_buffer[$], "
+         "runtime_config.paged_kv_num_pages_buffer[$], bi_);",
          group_id,
          group_id);
   code.e("  int kv_len_ = (lp_ - fp_ - 1) * "
@@ -4927,10 +4908,9 @@ int TaskRegister::register_mla_kv_gather_sm100_task(
   code.e("  int qo_fp_ = runtime_config.qo_indptr_buffer[bi_];");
   code.e("  int fp_ = runtime_config.paged_kv_indptr_buffer[$][bi_];",
          group_id);
-  code.e("  int lp_ = runtime_config.paged_kv_num_pages_buffer[$] != nullptr "
-         "? fp_ + runtime_config.paged_kv_num_pages_buffer[$][bi_] "
-         ": runtime_config.paged_kv_indptr_buffer[$][bi_ + 1];",
-         group_id,
+  code.e("  int lp_ = kernel::kv_segment_end("
+         "runtime_config.paged_kv_indptr_buffer[$], "
+         "runtime_config.paged_kv_num_pages_buffer[$], bi_);",
          group_id,
          group_id);
   code.e("  int S_ = (lp_ - fp_ - 1) * "
@@ -5243,10 +5223,9 @@ int TaskRegister::register_mla_mtp_decode_tp2_sm100_task(
   code.e("  int bi_ = task_desc->task_metadata.request_id;");
   code.e("  int fp_ = runtime_config.paged_kv_indptr_buffer[$][bi_];",
          group_id);
-  code.e("  int lp_ = runtime_config.paged_kv_num_pages_buffer[$] != nullptr "
-         "? fp_ + runtime_config.paged_kv_num_pages_buffer[$][bi_] "
-         ": runtime_config.paged_kv_indptr_buffer[$][bi_ + 1];",
-         group_id,
+  code.e("  int lp_ = kernel::kv_segment_end("
+         "runtime_config.paged_kv_indptr_buffer[$], "
+         "runtime_config.paged_kv_num_pages_buffer[$], bi_);",
          group_id,
          group_id);
   code.e("  int kv_len_ = (lp_ - fp_ - 1) * "
@@ -5342,10 +5321,9 @@ int TaskRegister::register_mla_mtp_decode_tp4_sm100_task(
   code.e("  int bi_ = task_desc->task_metadata.request_id;");
   code.e("  int fp_ = runtime_config.paged_kv_indptr_buffer[$][bi_];",
          group_id);
-  code.e("  int lp_ = runtime_config.paged_kv_num_pages_buffer[$] != nullptr "
-         "? fp_ + runtime_config.paged_kv_num_pages_buffer[$][bi_] "
-         ": runtime_config.paged_kv_indptr_buffer[$][bi_ + 1];",
-         group_id,
+  code.e("  int lp_ = kernel::kv_segment_end("
+         "runtime_config.paged_kv_indptr_buffer[$], "
+         "runtime_config.paged_kv_num_pages_buffer[$], bi_);",
          group_id,
          group_id);
   code.e("  int kv_len_ = (lp_ - fp_ - 1) * "
@@ -5444,10 +5422,9 @@ int TaskRegister::register_mla_mtp_decode_tp8_sm100_task(
   code.e("  int bi_ = task_desc->task_metadata.request_id;");
   code.e("  int fp_ = runtime_config.paged_kv_indptr_buffer[$][bi_];",
          group_id);
-  code.e("  int lp_ = runtime_config.paged_kv_num_pages_buffer[$] != nullptr "
-         "? fp_ + runtime_config.paged_kv_num_pages_buffer[$][bi_] "
-         ": runtime_config.paged_kv_indptr_buffer[$][bi_ + 1];",
-         group_id,
+  code.e("  int lp_ = kernel::kv_segment_end("
+         "runtime_config.paged_kv_indptr_buffer[$], "
+         "runtime_config.paged_kv_num_pages_buffer[$], bi_);",
          group_id,
          group_id);
   code.e("  int kv_len_ = (lp_ - fp_ - 1) * "

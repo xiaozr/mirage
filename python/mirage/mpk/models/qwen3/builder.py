@@ -47,7 +47,6 @@ class Qwen3Builder(GraphBuilder):
                               model_config: MirageModelConfig):
         self.position_embeddings = model_config.position_embeddings
         
-        
         self.hidden_size = model_config.hidden_size
         self.intermediate_size = model_config.intermediate_size
         
@@ -99,8 +98,6 @@ class Qwen3Builder(GraphBuilder):
         self.fused_outdim_2 = 2 * self.intermediate_size
         
         self.num_layers = len(self.model.model.layers)
-        
-        assert getattr(self.mpk, "kv_plan", None) is not None
         
         print(f"build_from_model: Model name: {self.model_name}, num_layers: {self.num_layers}, hidden_size: {self.hidden_size}, intermediate_size: {self.intermediate_size}, vocab_size: {self.vocab_size}, num_q_heads: {self.num_q_heads}, num_kv_heads: {self.num_kv_heads}, num_local_q_heads: {self.num_local_q_heads}, num_local_kv_heads: {self.num_local_kv_heads}, head_dim: {self.head_dim}, fused_outdim_1: {self.fused_outdim_1}, fused_outdim_2: {self.fused_outdim_2}")
         

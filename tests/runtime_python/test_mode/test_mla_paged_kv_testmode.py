@@ -91,8 +91,6 @@ def main():
     params["meta_tensors"] = {
         "prompt_lengths": torch.tensor([PROMPT_LEN], dtype=torch.int32,
                                        device=device),
-        **plan.build_meta_tensors(max_num_batched_requests=1,
-                                  max_seq_length=MAX_SEQ_LENGTH),
     }
     pk = PersistentKernel(**params)
     from mirage.mpk.kvcache import KVEventLog

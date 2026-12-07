@@ -45,8 +45,6 @@ __device__ __forceinline__ void multitoken_paged_attention_task_impl(
     void const *sin_ptr,
     float q_eps,
     float k_eps,
-    // Live pages per slot (fixed-slot page table): the segment ends at
-    // indptr[i] + num_pages[i]. nullptr = dense CSR, ends at indptr[i + 1].
     int const *paged_kv_num_pages_buffer_ptr = nullptr) {
   if constexpr ((MAX_TOKENS * NUM_QO_HEADS) <= 16) {
     multitoken_paged_attention_task_impl_4_16<T,

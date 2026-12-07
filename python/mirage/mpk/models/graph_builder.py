@@ -37,34 +37,18 @@ class MirageModelConfig:
 
 
 class GraphBuilder(abc.ABC):
-    """Base for the per-model task-graph builders.
-
-    A subclass reaches its KV caches through `self.mpk.kv_plan`. Whoever
-    constructs the PersistentKernel holds the plan.
-    """
-
     def __init__(self, mpk, weights: Optional[Dict[str, Any]] = None):
         self.mpk = mpk
         self.weights = weights or {}
-        plan = getattr(mpk, "kv_plan", None)
-        if plan is not None:
-            assert len(plan.groups) == len(mpk.kv_groups)
 
     @staticmethod
     def kv_streams(config, world_size: int = 1):
-        """This model's KV streams. EVERY builder must override this.
-
-        Called BEFORE the PersistentKernel exists, because the plan supplies
-        its kv_groups and the page-table meta tensors. Caches are then reached
-        through `self.mpk.kv_plan.attach(self.mpk, layer)`.
-        """
-        raise NotImplementedError(
-            "this builder does not declare its KV streams")
+        """The model's KV streams (list of KVStream). Layers reach their
+        caches through self.mpk.kv_plan.attach(self.mpk, layer)."""
+        raise NotImplementedError
 
     @staticmethod
     def load_config(model_name: str, model_path: str | None = None):
-        """The config to hand kv_streams(). AutoConfig by default; override
-        it for an architecture transformers does not know."""
         from transformers import AutoConfig
 
         return AutoConfig.from_pretrained(model_path or model_name)

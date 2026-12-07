@@ -308,9 +308,6 @@ if __name__ == "__main__":
                 "num_new_tokens": num_new_tokens,
                 "prompt_lengths": prompt_lengths,
                 "qo_indptr_buffer": qo_indptr_buffer,
-                **kv_plan.build_meta_tensors(
-                    max_seq_length=args.max_seq_length,
-                    max_num_batched_requests=args.max_num_batched_requests),
             },
             profiler_tensor=profiler_tensor,
             trace_name=args.trace_name,

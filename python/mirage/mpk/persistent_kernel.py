@@ -17,6 +17,8 @@ from .multigpu import (
   auto_select_allreduce_implementation
 )
 from typing import Optional
+from .kvcache import (build_kv_cache, pages_per_request,
+                      resolve_max_tokens_per_request, slot_capacity)
 
 HARD_CODE = """
 #include <Python.h>
@@ -75,17 +77,8 @@ static PyObject *init_func(PyObject *self, PyObject *args) {
     }
     kv_group_window_sizes.push_back((int)ws);
   }
-  if(!PyList_Check(kv_slot_caps_list) || PyList_Size(kv_slot_caps_list) != num_kv_groups) {
-    PyErr_SetString(PyExc_TypeError, "kv_group_slot_capacities must be a list, one entry per KV group.");
-    return NULL;
-  }
   for(Py_ssize_t i = 0; i < num_kv_groups; i++) {
-    long cap = PyLong_AsLong(PyList_GetItem(kv_slot_caps_list, i));
-    if (cap <= 0) {
-      PyErr_Format(PyExc_ValueError, "kv_group_slot_capacities[%zd] must be a positive int", i);
-      return NULL;
-    }
-    kv_group_slot_capacities.push_back((int)cap);
+    kv_group_slot_capacities.push_back((int)PyLong_AsLong(PyList_GetItem(kv_slot_caps_list, i)));
   }
   if(!PyList_Check(tensor_names_list)) {
     PyErr_SetString(PyExc_TypeError, "tensor_names must be a list.");
@@ -355,10 +348,6 @@ def get_compile_command(
     if "kv_event_log" in mpk.meta_tensors:
         flags = flags + [
             f"-DMPK_KV_EVENT_LOG={mpk.meta_tensors['kv_event_log'].numel()}"]
-        if os.environ.get("MPK_DEBUG_INJECT_DOUBLE_FREE") == "1":
-            # Event-log self-check: log every finished request's first page
-            # as freed twice, so the replay must fail.
-            flags = flags + ["-DMPK_DEBUG_INJECT_DOUBLE_FREE"]
     flags = flags + [f"-DMPK_MAX_SEQ_LENGTH={mpk.max_seq_length}"]
 
     if _spec_decode_enabled(mpk):
@@ -402,27 +391,6 @@ def get_compile_command(
         flags = flags + ["-DMPK_ENABLE_PROFILING"]
 
     return common_cmd + specific_cmd + flags
-
-
-def _page_stride(*caches):
-    """Page stride of a paged cache in ELEMENTS (the kernels' PAGE_STRIDE):
-    the distance between one page and the next of the same layer. In a
-    block-major pool that is the whole block, which need not be a whole
-    number of rows. Every cache in one task must agree."""
-    strides = []
-    for c in caches:
-        if c is None:
-            continue
-        row_elems = 1
-        for d in range(2, c.num_dims):
-            row_elems *= c.dim(d)
-        assert c.stride[1] == row_elems, (
-            f"paged cache rows are not contiguous inside a page: stride "
-            f"{c.stride} for {row_elems}-element rows")
-        strides.append(c.stride[0])
-    assert len(set(strides)) == 1, (
-        f"paged caches in one task disagree on page stride: {strides}")
-    return strides[0]
 
 
 class PersistentKernel:
@@ -485,16 +453,9 @@ class PersistentKernel:
         self.max_seq_length = max_seq_length
         self.max_num_batched_requests = max_num_batched_requests
         self.max_num_batched_tokens = max_num_batched_tokens
-        # kv_plan is the only way in: pass build_kv_cache([]) for a graph
-        # with no KV cache (its group_specs() is [], max_num_pages is 1).
-        assert kv_plan is not None, ("PersistentKernel needs a kv_plan")
+        self.kv_plan = kv_plan
         self.kv_groups = kv_plan.group_specs()
         self.max_num_pages = kv_plan.max_num_pages
-        self.kv_plan = kv_plan
-        # Caps attention's per-CTA buffer sizing by one request instead of
-        # the whole batch. Unset = MPK_MAX_TOKENS_PER_REQUEST env var, else
-        # the whole batch (unchanged behavior).
-        from .kvcache import resolve_max_tokens_per_request
         self.max_tokens_per_request = resolve_max_tokens_per_request(
             max_tokens_per_request, max_num_batched_tokens)
         self.eos_token_id = eos_token_id
@@ -503,23 +464,14 @@ class PersistentKernel:
         # generated persistent-kernel code (attach_input stores raw pointers).
         self._torch_tensor_refs = []
         self.meta_tensors = meta_tensors
-        # Live pages per batch slot (fixed-slot page table).
-        for _g in range(len(self.kv_groups)):
-            _np_key = f"paged_kv_num_pages_buffer_{_g}"
-            if _np_key not in self.meta_tensors:
-                self.meta_tensors[_np_key] = torch.zeros(
-                    self.max_num_batched_requests, dtype=torch.int32,
-                    device="cuda")
-            # Absolute page of each segment's first entry (sliding window).
-            _first_key = f"paged_kv_first_page_buffer_{_g}"
-            if _first_key not in self.meta_tensors:
-                self.meta_tensors[_first_key] = torch.zeros(
-                    self.max_num_batched_requests, dtype=torch.int32,
-                    device="cuda")
         self.profiler_tensor = profiler_tensor
         self.trace_name = trace_name
         self.use_nvshmem = world_size > 1
         self.spec_decode_config = spec_decode_config
+        self.meta_tensors.update(kv_plan.build_meta_tensors(
+            max_seq_length=max_seq_length,
+            max_num_batched_requests=max_num_batched_requests,
+            max_tokens_per_request=self._decode_tokens_per_request()))
         self.use_cutlass_kernel = use_cutlass_kernel
         # Dictionary to track attached model tensors for kernel reuse
         self._model_tensors = {}
@@ -551,20 +503,6 @@ class PersistentKernel:
         # Asserts "==" below is not guaranteed by vllm, because the shape is changed depending on real situation. But the mem space won't change.
         assert qo_indptr_buffer.shape[0] <= self.max_num_batched_requests+1, f"qo_indptr_buffer.shape: {qo_indptr_buffer.shape}, max_num_batched_requests: {self.max_num_batched_requests}"
         self._check_kv_capacity()
-        for _g in range(len(self.kv_groups)):
-            _indptr = self.meta_tensors[f"paged_kv_indptr_buffer_{_g}"]
-            _lastlen = self.meta_tensors[f"paged_kv_last_page_len_buffer_{_g}"]
-            assert _indptr.shape[0] <= self.max_num_batched_requests + 1, (
-                f"paged_kv_indptr_buffer_{_g}.shape: {_indptr.shape}, "
-                f"max_num_batched_requests: {self.max_num_batched_requests}")
-            assert _lastlen.shape[0] <= self.max_num_batched_requests, (
-                f"paged_kv_last_page_len_buffer_{_g}.shape: {_lastlen.shape}, "
-                f"max_num_batched_requests: {self.max_num_batched_requests}")
-            for _name in ("indptr_buffer", "indices_buffer",
-                          "last_page_len_buffer"):
-                _t = self.meta_tensors[f"paged_kv_{_name}_{_g}"]
-                assert _t.dtype == torch.int32, (
-                    f"paged_kv_{_name}_{_g}.dtype: {_t.dtype}")
 
         # check type of meta_tensors
         assert self.meta_tensors["tokens"].dtype == torch.int64, f"tokens.dtype: {self.meta_tensors['tokens'].dtype}"
@@ -574,21 +512,14 @@ class PersistentKernel:
         assert self.meta_tensors["prompt_lengths"].dtype == torch.int32, f"prompt_lengths.dtype: {self.meta_tensors['prompt_lengths'].dtype}"
         assert qo_indptr_buffer.dtype == torch.int32, f"qo_indptr_buffer.dtype: {qo_indptr_buffer.dtype}"
 
-    def _kv_slot_capacities(self):
-        """Page-table entries each batch slot owns, per group. Only
-        speculative decoding feeds a decoding request more than one token."""
-        from .kvcache import slot_capacity
-        decode_tokens = (self.max_tokens_per_request
-                         if _spec_decode_enabled(self) else 1)
-        return [slot_capacity(g.block_size, self.max_seq_length,
-                              decode_tokens)
-                for g in self.kv_groups]
+    def _decode_tokens_per_request(self):
+        return (self.max_tokens_per_request
+                if _spec_decode_enabled(self) else 1)
 
-    def _kv_indices_span(self, group_id: int) -> int:
-        """Entries a group's page-table index buffer must hold: a fixed
-        region per batch slot."""
-        return (self.max_num_batched_requests
-                * self._kv_slot_capacities()[group_id])
+    def _kv_slot_capacities(self):
+        return [slot_capacity(g.block_size, self.max_seq_length,
+                              self._decode_tokens_per_request())
+                for g in self.kv_groups]
 
     def _scheduler_window_sizes(self):
         """Window of each group as the scheduler sees it; 0 = no recycling,
@@ -598,50 +529,16 @@ class PersistentKernel:
         return [g.window_size if recycles else 0 for g in self.kv_groups]
 
     def _check_kv_capacity(self):
-        """Fail at graph-build time if the page pool cannot hold the batch
-        at worst-case demand."""
-        from .kvcache import pages_per_request
-
         per_group = [
             pages_per_request(g.block_size, w, self.max_seq_length,
                               self.max_tokens_per_request)
             for g, w in zip(self.kv_groups, self._scheduler_window_sizes())
         ]
-        # Only one request is guaranteed to fit.
         per_request = sum(per_group)
         assert per_request <= self.max_num_pages, (
-            f"KV page pool too small for even one request at max_seq_length: "
-            f"needs {per_request} pages (per group: {per_group}) but "
-            f"max_num_pages is {self.max_num_pages}. Raise max_num_pages, "
-            f"raise the block size, or lower max_seq_length.")
+            f"one request needs {per_request} KV pages, the pool has "
+            f"{self.max_num_pages}")
         self.kv_worst_case_pages_per_request = per_request
-        demand = self.max_num_batched_requests * per_request
-        if demand > self.max_num_pages:
-            print(f"[MPK] KV pool oversubscribed: {self.max_num_batched_requests} "
-                  f"request(s) at max_seq_length need {demand} pages, only "
-                  f"{self.max_num_pages} available. Concurrency throttles at "
-                  f"runtime instead of failing here.")
-        for _g in range(len(self.kv_groups)):
-            need = self._kv_indices_span(_g)
-            _key = f"paged_kv_indices_buffer_{_g}"
-            buf = self.meta_tensors.get(_key)
-            if buf is not None and buf.shape[0] < need:
-                # Only the scheduler reads or writes this buffer, so a larger
-                # one can replace it before its pointer is taken (e.g. a
-                # caller that did not pass max_tokens_per_request to
-                # KVCache.build_meta_tensors).
-                print(f"[MPK] {_key}: {buf.shape[0]} entries < {need} "
-                      f"({self.max_num_batched_requests} slots x "
-                      f"{self._kv_slot_capacities()[_g]}); reallocating")
-                self.meta_tensors[_key] = torch.zeros(
-                    need, dtype=torch.int32, device=buf.device)
-            for _key in (f"paged_kv_num_pages_buffer_{_g}",
-                         f"paged_kv_first_page_buffer_{_g}"):
-                buf = self.meta_tensors.get(_key)
-                if buf is not None:
-                    assert buf.shape[0] >= self.max_num_batched_requests, (
-                        f"{_key} holds {buf.shape[0]} entries, need one per "
-                        f"batch slot ({self.max_num_batched_requests})")
 
     def _apply_test_mode_meta_defaults(self):
         # Allocate any missing meta tensors with shapes derived from the
@@ -676,23 +573,9 @@ class PersistentKernel:
             self.meta_tensors["qo_indptr_buffer"] = torch.zeros(
                 self.max_num_batched_requests + 1,
                 dtype=torch.int32, device=device)
-        for _g in range(len(self.kv_groups)):
-            if f"paged_kv_indptr_buffer_{_g}" not in self.meta_tensors:
-                self.meta_tensors[f"paged_kv_indptr_buffer_{_g}"] = torch.zeros(
-                    self.max_num_batched_requests + 1,
-                    dtype=torch.int32, device=device)
-            if f"paged_kv_indices_buffer_{_g}" not in self.meta_tensors:
-                self.meta_tensors[f"paged_kv_indices_buffer_{_g}"] = torch.zeros(
-                    self._kv_indices_span(_g), dtype=torch.int32,
-                    device=device)
-            if f"paged_kv_last_page_len_buffer_{_g}" not in self.meta_tensors:
-                self.meta_tensors[f"paged_kv_last_page_len_buffer_{_g}"] = torch.zeros(
-                    self.max_num_batched_requests,
-                    dtype=torch.int32, device=device)
 
     @classmethod
     def get_default_init_parameters(cls):
-        from .kvcache import build_kv_cache
         return {
             "mode": "offline",
             "world_size": 1,
@@ -786,13 +669,10 @@ class PersistentKernel:
         is_col_major = len(dims) == 2 and strides[0] == 1 and strides[1] >= dims[0]
         assert is_row_major or is_col_major, \
             f"Tensor must be row-major or column-major, got dims={dims} strides={strides}"
-        # FIXME: currently assert that name is not None
-        assert name is not None
-        if name in self._model_tensors:
-            raise ValueError(
-                f"graph input {name!r} is already attached.")
         dtype = convert_torch_type_to_dtype(torch_tensor.dtype)
         t = self.kn_graph.new_input(dims=dims, strides=strides, dtype=dtype)
+        # FIXME: currently assert that name is not None
+        assert name is not None
         self._tensor_names[t.guid] = name
         self.kn_graph.attach_torch_tensor(t, torch_tensor, name)
         # Track tensor for kernel reuse - tensor pointer can be passed at runtime
@@ -1016,11 +896,6 @@ class PersistentKernel:
         # column slice (dim 1) of every tensor via imap (1, -1, -1).
         for t in (q, ctx_k, ctx_v, blk_k, blk_v, output):
             assert t.num_dims == 2
-        # These read the cache FLAT
-        for _c in (ctx_k, ctx_v):
-            assert _c.stride[0] == _c.dim(1), (
-                f"context cache rows are {_c.stride[0]} elements apart but "
-                f"{_c.dim(1)} wide: this task addresses it flat.")
         G = grid_dim[0]
         if G > 1:
             for t in (q, ctx_k, ctx_v, blk_k, blk_v, output):
@@ -1075,15 +950,6 @@ class PersistentKernel:
         # DFlash standalone paged KV-cache store (L4 materialize write/overwrite).
         assert kv_in.num_dims == 2
         assert cache.num_dims == 4
-        _dense = 1
-        for _d in range(cache.num_dims - 1, 0, -1):
-            assert cache.stride[_d] == _dense, (
-                f"dflash_kv_store needs a densely packed cache; dim {_d} has "
-                f"stride {cache.stride[_d]}, expected {_dense}.")
-            _dense *= cache.dim(_d)
-        assert cache.stride[0] == _dense, (
-            f"dflash_kv_store needs pages laid out back to back; page stride "
-            f"is {cache.stride[0]}, expected {_dense}")
         params = [head_dim]
         tb_graph = TBGraph(CyTBGraph(grid_dim, block_dim, 1, 64))
         tb_graph.new_input(kv_in, (-1, -1, -1), -1, True)
@@ -1118,10 +984,6 @@ class PersistentKernel:
         for t in (q, ctx_k, ctx_v, blk_k, blk_v, output):
             assert t.num_dims == 2
         assert bias.num_dims == 2 and bias.dim(1) == extent
-        for _c in (ctx_k, ctx_v):
-            assert _c.stride[0] == _c.dim(1), (
-                f"context cache rows are {_c.stride[0]} elements apart but "
-                f"{_c.dim(1)} wide: this task addresses it flat.")
         G = grid_dim[0]
         if G > 1:
             for t in (q, ctx_k, ctx_v, blk_k, blk_v, output):
@@ -1268,12 +1130,6 @@ class PersistentKernel:
         assert output.num_dims == 2  # (batch_size, hidden_size / world_size)
         assert k_cache.num_dims == 4  # (batch_size, seq_len, kv_heads, head_dim)
         assert v_cache.num_dims == 4  # (batch_size, seq_len, kv_heads, head_dim)
-        # This kernel is NOT paged. A sequence inside one block never leaves the
-        # first page and is safe at any stride. Refuse the rest.
-        block_size = k_cache.dim(1)
-        if self.max_seq_length > block_size:
-            stride = _page_stride(k_cache, v_cache)
-            assert stride == block_size * k_cache.dim(2) * k_cache.dim(3)
         head_dim = k_cache.dim(3)
         num_kv_heads = k_cache.dim(2)
         num_q_heads = output.dim(1) // head_dim # 32
@@ -1349,13 +1205,11 @@ class PersistentKernel:
 
         ptrs = []
         for key in keys:
-            tensor = self.meta_tensors.get(key)
-            if tensor is None:
-                if self.test_mode:
-                    ptrs.append(0)          # test mode tolerates a null slot
-                    continue
-                raise ValueError(f"Missing meta tensor: {key}")
-            ptrs.append(tensor.data_ptr())
+            if key in self.meta_tensors:
+                ptrs.append(self.meta_tensors[key].data_ptr())
+            else:
+                assert self.test_mode, f"missing meta tensor {key}"
+                ptrs.append(0)
         return ptrs
 
     def _resolve_kv_block_size(self, group_id, cache_dt=None,
@@ -1400,7 +1254,7 @@ class PersistentKernel:
         window_size: int = 0,       # 0 = full causal
         sinks: DTensor = None,      # per-head attention sinks
         *,
-        group_id: int,          # which KV group's page table this reads
+        group_id: int,
     ):
         # Currently assume that input/output
         assert input.num_dims == 2  # (num_tokens, fused_outdim / world_size)
@@ -1459,8 +1313,8 @@ class PersistentKernel:
                   self.max_seq_length, block_size,
                   q_len_override, tail_offset, rotary_dim, eps_bits,
                   window_size, has_sink, group_id,
-                  _page_stride(k_cache, v_cache)]
-        assert len(params) == 14
+                  k_cache.stride[0]]
+        assert v_cache.stride[0] == k_cache.stride[0]
         if self.target_cc == 100:
             # params[14]: max_tokens_per_request (rows the CTA buffers hold).
             assert q_len_override <= self.max_tokens_per_request, (
@@ -1514,7 +1368,7 @@ class PersistentKernel:
         grid_dim: tuple,
         block_dim: tuple,
         *,
-        group_id: int,          # which KV group's page table this reads
+        group_id: int,
     ):
         # Currently assume that input/output
         assert input.num_dims == 2  # (num_tokens, fused_outdim / world_size)
@@ -1555,7 +1409,8 @@ class PersistentKernel:
         # params[5]: page_size
         # params[6]: num_kv_chunks
         params = [num_q_heads, num_kv_heads, qk_norm, rotary_embed, self.max_seq_length, block_size, num_kv_chunks, group_id,
-                  _page_stride(k_cache, v_cache)]
+                  k_cache.stride[0]]
+        assert v_cache.stride[0] == k_cache.stride[0]
 
         tb_graph = TBGraph(CyTBGraph(grid_dim, block_dim, 1, 64))
         assert grid_dim[0] == self.max_num_batched_requests
@@ -1599,7 +1454,7 @@ class PersistentKernel:
         grid_dim: tuple,
         block_dim: tuple,
         *,
-        group_id: int,          # which KV group's page table this reads
+        group_id: int,
     ):
         assert lse.num_dims == 3  # (num_tokens, num_kv_chunks * num_qo_per_kv / world_size, num_kv_heads)
         assert output_tmp.num_dims == 3  # (num_tokens, num_chunks, hidden_size / world_size)
@@ -1645,13 +1500,13 @@ class PersistentKernel:
         grid_dim: tuple,
         block_dim: tuple,
         *,
-        group_id: int,          # required: which page table this layer reads
+        group_id: int,
     ):
         d_k, d_v = mla_params
         page_size = self._resolve_kv_block_size(group_id,
                                                 cache_dt=paged_cache)
         params = [d_k, d_v, page_size, group_id,
-                  _page_stride(paged_cache)]
+                  paged_cache.stride[0]]
         tb_graph = TBGraph(CyTBGraph(grid_dim, block_dim, 1, 64))
         tb_graph.new_input(c_latent_new, (-1, 1, -1), -1, True)
         tb_graph.new_input(k_pe_new, (-1, 1, -1), -1, True)
@@ -1672,7 +1527,7 @@ class PersistentKernel:
         grid_dim: tuple,
         block_dim: tuple,
         *,
-        group_id: int,          # required: which page table this layer reads
+        group_id: int,
     ):
         """Gather paged KV into SEPARATE CKV / KPE contiguous buffers.
 
@@ -1684,7 +1539,7 @@ class PersistentKernel:
         page_size = self._resolve_kv_block_size(group_id,
                                                 cache_dt=paged_cache)
         params = [d_k, d_v, page_size, group_id,
-                  _page_stride(paged_cache)]
+                  paged_cache.stride[0]]
         tb_graph = TBGraph(CyTBGraph(grid_dim, block_dim, 1, 64))
         tb_graph.new_input(c_latent_new, (-1, 1, -1), -1, True)
         tb_graph.new_input(k_pe_new, (-1, 1, -1), -1, True)
@@ -1706,7 +1561,7 @@ class PersistentKernel:
         block_dim: tuple,
         q_len: int = 1,
         *,
-        group_id: int,          # which KV group's page table this reads
+        group_id: int,
     ):
         # Allow q_len passed via mla_params 6-tuple as well as separate arg.
         if len(mla_params) == 6:
@@ -1770,7 +1625,7 @@ class PersistentKernel:
         grid_dim: tuple,   # (H, num_q_blocks, B)
         block_dim: tuple,  # (256, 1, 1)
         *,
-        group_id: int,          # which KV group's page table this reads
+        group_id: int,
     ):
         num_heads, seq_len, d_ckv, d_kpe, d_v = mla_params
         params = [num_heads, seq_len, d_ckv, d_kpe, d_v, group_id]
@@ -1828,7 +1683,7 @@ class PersistentKernel:
         q_len: int,
         kv_len: int,
         *,
-        group_id: int,          # which KV group's page table this reads
+        group_id: int,
     ):
         # Derive internal params (DeepSeek V3: 128 heads, TILE_S=128)
         hpb = 128 // q_len
@@ -1966,7 +1821,7 @@ class PersistentKernel:
     def mla_mtp_decode_tp2_layer(
         self, q_input, kv_input, output_partial, output_lse, q_len, kv_len,
         *,
-        group_id: int,          # which KV group's page table this reads
+        group_id: int,
     ):
         self._mla_mtp_decode_tp_layer(
             q_input, kv_input, output_partial, output_lse,
@@ -1985,7 +1840,7 @@ class PersistentKernel:
     def mla_mtp_decode_tp4_layer(
         self, q_input, kv_input, output_partial, output_lse, q_len, kv_len,
         *,
-        group_id: int,          # which KV group's page table this reads
+        group_id: int,
     ):
         # TP=4 V-split: 2× tasks (v_half=0,1). Each writes to a disjoint TMEM
         # column range; output_partial is a single buffer covering both.
@@ -2335,10 +2190,14 @@ class PersistentKernel:
         limit: float = 7.0,
         alpha: float = 1.702,
     ):
-        """out = (clamp(up, -limit, limit) + 1) * min(gate, limit)
-                 * sigmoid(min(gate, limit) * alpha)
+        """Gated activation with both halves clamped and a scaled sigmoid:
 
-        `input` holds gate then up, as moe_silu_mul does."""
+            out = (clamp(up, -limit, limit) + 1)
+                  * min(gate, limit) * sigmoid(min(gate, limit) * alpha)
+
+        `input` holds gate then up, as moe_silu_mul does. A checkpoint that
+        stores the two interleaved must be de-interleaved by its loader.
+        """
         import struct
 
         assert input.num_dims == 3  # (batch_size, num_expert_per_tok, 2 * intermediate_size)

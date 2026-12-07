@@ -176,9 +176,6 @@ class Glm4MoeBuilder(GraphBuilder):
         self.sin_pos_embed = self._attach(
             self._pin(emb.sin().to(torch.bfloat16)), "sin_pos_embed")
 
-        # KV caches
-        assert getattr(self.mpk, "kv_plan", None) is not None
-
         # lm head / argmax
         self.padded_vocab_size = ((self.vocab_size + 255) // 256) * 256
         self.argmax_in = self._buf("argmax_in", (mbt, self.padded_vocab_size))

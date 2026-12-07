@@ -36,8 +36,6 @@ from ...persistent_kernel import PersistentKernel
 from ...model_registry import register_model_builder
 from ....core import bfloat16, float32, int32, int64
 
-bfloat16_t = torch.bfloat16
-
 # ---- Inkling architecture constants (config.json text_config) --------------
 HIDDEN_SIZE = 6144
 NUM_Q_HEADS = 64
@@ -92,14 +90,9 @@ def is_local_layer(layer_idx: int, local_layer_ids=None) -> bool:
 
 
 def inkling_kv_streams(config, world_size: int = 1):
-    """Inkling's two attention kinds, as two unpaged KV streams.
-
-    inkling_attention currently reads context as one flat [max_ctx, kv_width]
-    array (`ctx_k + j * KV_STRIDE`) and the store writes absolute rows."""
-    if world_size != 1:
-        raise NotImplementedError(
-            "Inkling v1 supports world_size == 1 only, so its KV is not "
-            "sharded; see InklingBuilder.__init__")
+    """Local and global attention as two unpaged streams: inkling_attention
+    reads the context as one flat [max_ctx, kv_width] array."""
+    assert world_size == 1, "Inkling supports world_size == 1 only"
     tc = _text_config(config)
     num_layers = _cfg_get(tc, "num_hidden_layers", NUM_LAYERS)
     head_dim = _cfg_get(tc, "head_dim", HEAD_DIM)
@@ -111,8 +104,8 @@ def inkling_kv_streams(config, world_size: int = 1):
     def stream(name, nkv, layers):
         return KVStream(
             name, layers=layers,
-            components=[("k", (nkv, head_dim), bfloat16_t),
-                        ("v", (nkv, head_dim), bfloat16_t)],
+            components=[("k", (nkv, head_dim), torch.bfloat16),
+                        ("v", (nkv, head_dim), torch.bfloat16)],
             kind=KVMode.FLAT)
 
     local = tuple(i for i in range(num_layers) if is_local(i))
@@ -131,8 +124,7 @@ class InklingBuilder(GraphBuilder):
 
     def __init__(self, mpk: PersistentKernel, weights: Optional[dict] = None):
         super().__init__(mpk, weights)
-        self.kv_plan = getattr(mpk, "kv_plan", None)
-        assert self.kv_plan is not None
+        self.kv_plan = mpk.kv_plan
         self.world_size = mpk.world_size
         self.rank = mpk.mpi_rank
         self.input_tokens = mpk.meta_tensors["input_tokens"]
@@ -199,8 +191,6 @@ class InklingBuilder(GraphBuilder):
 
     @property
     def max_ctx(self) -> int:
-        """Rows the flat cache holds. It is indexed by absolute position, so
-        this is the run length."""
         return self.mpk.max_seq_length
 
     # ------------------------------------------------------------- loading
@@ -465,11 +455,7 @@ class InklingBuilder(GraphBuilder):
             grid_dim=(grid_for_rmsnorm_linear_layer(extent), 1, 1),
             block_dim=(128, 1, 1))
 
-        # KV caches from the plan: [max_ctx, nkv, D] per component.
         kv = self.kv_plan.attach(mpk, i)
-        assert kv["group_id"] is None, (
-            f"layer {i} resolved to group {kv['group_id']}: inkling declares "
-            f"unpaged streams, and these tasks read the cache flat")
         k_cache, v_cache = kv["k_cache"], kv["v_cache"]
         mpk.dflash_kv_store_layer(
             kv_in=k_normed, slot_mapping=self.step_dt,

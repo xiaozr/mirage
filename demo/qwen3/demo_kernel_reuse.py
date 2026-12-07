@@ -526,9 +526,6 @@ def main():
         "num_new_tokens": num_new_tokens,
         "prompt_lengths": prompt_lengths,
         "qo_indptr_buffer": qo_indptr_buffer,
-        **kv_plan.build_meta_tensors(
-            max_seq_length=args.max_seq_length,
-            max_num_batched_requests=args.max_num_batched_requests),
     }
 
     # Clean output directory
@@ -633,10 +630,6 @@ def main():
         "num_new_tokens": torch.full((args_mismatch.max_num_batched_requests,), 1, dtype=torch.int32, device="cuda"),
         "prompt_lengths": torch.full((args_mismatch.max_num_batched_requests,), 0, dtype=torch.int32, device="cuda"),
         "qo_indptr_buffer": torch.empty(args_mismatch.max_num_batched_requests + 1, dtype=torch.int32, device="cuda"),
-        # Sized for the WRONG request count.
-        **kv_plan.build_meta_tensors(
-            max_seq_length=args.max_seq_length,
-            max_num_batched_requests=args_mismatch.max_num_batched_requests),
     }
     
     try:

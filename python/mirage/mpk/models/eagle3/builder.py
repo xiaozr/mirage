@@ -93,11 +93,8 @@ class Eagle3Builder:
         self.cfg = draft_config
         self.mbt = mpk.max_num_batched_tokens
 
-        # The draft's KV is a stream of the caller's plan, at its own layer id.
-        self.kv_plan = getattr(mpk, "kv_plan", None)
-        assert self.kv_plan is not None and draft_stream is not None
-        assert len(draft_stream.layers) == 1
-        self.draft_layer_id = draft_stream.layers[0]
+        self.kv_plan = mpk.kv_plan
+        (self.draft_layer_id,) = draft_stream.layers
 
         self.hidden_size = int(draft_config["hidden_size"])
         assert self.hidden_size == target_hidden_size, (
@@ -230,7 +227,6 @@ class Eagle3Builder:
             self.sd["norm.weight"].contiguous(), "eagle3_norm")
         self.w_lm_head = self._attach(self._lm_head_w, "eagle3_lm_head")
         self.d2t = self._attach(self._d2t, "eagle3_d2t")
-        # k_cache / v_cache came from kv_plan.attach()
         self.dummy_norm = self._attach(
             self._dummy_norm_buf, "eagle3_dummy_qk_norm")
 

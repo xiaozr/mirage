@@ -19,9 +19,7 @@ def _grid_x(output_size: int, cols_per_task: int = 64) -> int:
 
 
 def kv_streams(config, world_size: int = 1) -> list[KVStream]:
-    """GPT-OSS's two attention kinds are two KV streams: 12 sliding-window
-    layers and 12 full-attention layers, storing the same thing per token. The
-    two share a 12-slot pool and take the same block size."""
+    """Sliding-window and full-attention layers, one stream each."""
     num_kv_heads = config.num_key_value_heads // world_size
     layer_types = list(config.layer_types)
 
@@ -49,7 +47,7 @@ class GptOssBuilder(GraphBuilder):
 
     def __init__(self, mpk: PersistentKernel, weights: Optional[dict] = None):
         super().__init__(mpk, weights)
-        self.kv_plan = getattr(mpk, "kv_plan", None)
+        self.kv_plan = mpk.kv_plan
         self.world_size = mpk.world_size
         self.rank = mpk.mpi_rank
         self.input_tokens = mpk.meta_tensors["input_tokens"]
@@ -103,8 +101,6 @@ class GptOssBuilder(GraphBuilder):
         cos, sin = model.model.rotary_emb(dummy, positions)
         self.cos_table = torch.cat([cos[0], cos[0]], dim=-1).contiguous().to(torch.bfloat16)
         self.sin_table = torch.cat([sin[0], sin[0]], dim=-1).contiguous().to(torch.bfloat16)
-
-        assert self.kv_plan is not None
 
         state_dict = model.state_dict()
         self.build_from_dict(state_dict, with_lm_head=True)

@@ -121,7 +121,6 @@ class DeepSeekV3Builder(GraphBuilder):
         self.mtp_config = getattr(mpk, 'spec_decode_config', None)
 
     def _kv_cache(self, layer_id: int):
-        """This layer's paged cache and its group id, attached once."""
         cached = self._layer_caches.get(layer_id)
         if cached is None:
             kv = self.kv_plan.attach(self.mpk, layer_id)
@@ -141,8 +140,7 @@ class DeepSeekV3Builder(GraphBuilder):
         Args:
             layer_indices: If provided, only build these specific layer indices.
         """
-        self.kv_plan = getattr(self.mpk, "kv_plan", None)
-        assert self.kv_plan is not None
+        self.kv_plan = self.mpk.kv_plan
         self._layer_caches = {}
         self.position_embeddings = model_config.position_embeddings
 

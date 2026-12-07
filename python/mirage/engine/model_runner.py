@@ -33,13 +33,10 @@ class RunnerConfig:
     max_num_batched_tokens: int = 8
     max_seq_length: int = 512
     kv_budget: Optional[str] = "2GiB"
-    """Bytes for the KV cache. Give exactly one of this and ``max_num_pages``."""
+    """KV cache size; None sizes the pool by max_num_pages instead."""
 
     max_num_pages: int = 16
-
     page_size: int = 4096
-    """Logical tokens per page, shared by every kv stream. 0 leaves the choice to 
-    the planner's own default."""
 
     pinned_ring_capacity: int = 8
     """Power-of-2 capacity for the CPU↔GPU pinned ring buffers."""

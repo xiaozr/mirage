@@ -18,16 +18,20 @@
 namespace kernel {
 
 // How many KV tokens a paged-attention kernel loads per iteration.
-constexpr int KV_TILE_SM100 = 64;  // attention_sm100, dflash_sm100, tma
-constexpr int KV_TILE_HOPPER = 64; // multitoken_paged_attention_hopper
-constexpr int KV_TILE_AMPERE_4_16 =
-    64; // multitoken_paged_attention_4_16{,_split_kv}
-constexpr int KV_TILE_AMPERE_32_64 =
-    128; // multitoken_paged_attention_32_64{,_split_kv}
+constexpr int KV_TILE_SM100 = 64;         // attention_sm100, dflash_sm100, tma
+constexpr int KV_TILE_HOPPER = 64;        // multitoken_paged_attention_hopper
+constexpr int KV_TILE_AMPERE_4_16 = 64;   // multitoken_paged_attention_4_16
+constexpr int KV_TILE_AMPERE_32_64 = 128; // multitoken_paged_attention_32_64
 
-// The granularity prepare_next_batch frees a sliding window's pages at. Every
-// kernel that supports a window must tile at exactly this; the 128-token
-// Ampere variants may not grow one without changing this too.
+// prepare_next_batch frees a window's pages at this granularity, so a
+// windowed kernel must tile at exactly this.
 constexpr int KV_WINDOW_TILE = MPK_KV_WINDOW_TILE;
+
+// End of request i's segment in a page table. num_pages is null when the
+// caller fills a dense CSR table instead of fixed per-slot regions.
+__device__ __forceinline__ int
+    kv_segment_end(int const *indptr, int const *num_pages, int i) {
+  return num_pages != nullptr ? indptr[i] + num_pages[i] : indptr[i + 1];
+}
 
 } // namespace kernel

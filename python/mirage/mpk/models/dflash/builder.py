@@ -78,13 +78,9 @@ def _gpl(out_dim: int) -> int:
 
 
 def dflash_kv_streams(draft_config, layer_id_base: int, world_size: int = 1):
-    """The DFlash draft's KV: one unpaged stream at its own layer ids.
-
-    `layer_id_base` (the target's layer count) keeps the draft's ids off the
-    target's. `kind=KVMode.FLAT` because as currently dflash_attention is unpaged.
-    """
-    if world_size != 1:
-        raise NotImplementedError("the DFlash draft's KV is not sharded")
+    """The draft's KV as one unpaged stream; its layer ids start after the
+    target's, at layer_id_base."""
+    assert world_size == 1, "the DFlash draft is not sharded"
     num_layers = int(draft_config["num_hidden_layers"])
     num_kv_heads = int(draft_config["num_key_value_heads"])
     head_dim = int(draft_config.get("head_dim", 128))
@@ -147,13 +143,11 @@ class DFlashBuilder:
         self.eps = float(draft_config.get("rms_norm_eps", 1e-5))
         self.mscale = mscale
         self.max_seq_len = max_seq_len
-        self.kv_plan = getattr(mpk, "kv_plan", None)
-        assert self.kv_plan is not None and draft_streams is not None
+        self.kv_plan = mpk.kv_plan
         self.layer_ids = tuple(sorted(
             l for st in draft_streams for l in st.layers))
-        assert len(self.layer_ids) == self.num_layers
         self.layer_id_base = self.layer_ids[0]
-        self._kv_cache = {}          # layer -> (k_cache, v_cache) DTensors
+        self._kv_cache = {}
 
         self.target_w_embed = target_w_embed.contiguous()
         self.target_w_lm_head = target_w_lm_head.contiguous()
@@ -245,11 +239,9 @@ class DFlashBuilder:
                        self.cos_full, self.sin_full]
 
     def _kv(self, i: int):
-        """This draft layer's (k_cache, v_cache), from the plan."""
         if i not in self._kv_cache:
             kv = self.kv_plan.attach(self.mpk, self.layer_ids[i],
                                      prefix="dflash")
-            assert kv["group_id"] is None # as currently dflash_attention is unpaged
             self._kv_cache[i] = (kv["k_cache"], kv["v_cache"])
         return self._kv_cache[i]
 

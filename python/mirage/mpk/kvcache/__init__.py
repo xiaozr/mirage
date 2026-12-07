@@ -1,11 +1,3 @@
-"""Public surface of the KV cache subsystem.
-
-- kv_stream.py: the declaration vocabulary a model builder writes
-  (KVMode/KVSpec/KVStream/FlatStream).
-- kv_cache.py: the KVCache plan/pool object build_kv_cache() returns.
-- kv_planner.py: build_kv_cache(), the fitting/grouping algorithm, KVEventLog.
-"""
-
 from .kv_stream import KVMode, KVSpec, KVStream, FlatStream
 from .kv_cache import (
     KVCache,
@@ -19,7 +11,6 @@ from .kv_cache import (
 from .kv_planner import (
     build_kv_cache,
     plan_kv_groups,
-    KVUnificationError,
     KVEventLog,
     default_kv_tile,
     resolve_kv_budget,
@@ -27,7 +18,7 @@ from .kv_planner import (
 
 __all__ = [
     "KVMode", "KVSpec", "KVStream", "FlatStream",
-    "KVCache", "KVGroupConfig", "KVUnificationError", "KVEventLog",
+    "KVCache", "KVGroupConfig", "KVEventLog",
     "build_kv_cache", "plan_kv_groups", "pages_per_request", "slot_capacity",
     "resolve_max_tokens_per_request",
     "default_kv_tile", "resolve_kv_budget", "format_bytes", "KV_WINDOW_TILE",

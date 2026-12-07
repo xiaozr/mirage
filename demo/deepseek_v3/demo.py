@@ -301,9 +301,6 @@ if __name__ == "__main__":
                 max_num_batched_tokens=args.max_num_batched_tokens)
         except ValueError as e:
             raise SystemExit(str(e))
-        kv_meta_tensors = kv_plan.build_meta_tensors(
-            max_num_batched_requests=args.max_num_batched_requests,
-            max_seq_length=args.max_seq_length)
 
         eos_token_id = config.eos_token_id if not args.ignore_eos else -1
         # Handle eos_token_id being a list (common in DeepSeek V3)
@@ -330,7 +327,6 @@ if __name__ == "__main__":
                 "num_new_tokens": num_new_tokens,
                 "prompt_lengths": prompt_lengths,
                 "qo_indptr_buffer": qo_indptr_buffer,
-                **kv_meta_tensors,
             },
             profiler_tensor=profiler_tensor,
             trace_name=(
