@@ -28,19 +28,20 @@ HARD_CODE = """
 extern std::string g_task_graph_json_path;
 
 static PyObject *init_func(PyObject *self, PyObject *args) {
-  PyObject *meta_list, *py_profiler_buffer, *tensor_names_list, *tensor_ptrs_list, *py_json_path, *kv_block_sizes_list, *kv_window_sizes_list;
+  PyObject *meta_list, *py_profiler_buffer, *tensor_names_list, *tensor_ptrs_list, *py_json_path, *kv_block_sizes_list, *kv_window_sizes_list, *kv_slot_caps_list;
   std::vector<void*> meta_tensors;
   std::vector<std::string> model_tensor_names;
   std::vector<void*> model_tensor_ptrs;
   std::vector<int> kv_group_block_sizes;
   std::vector<int> kv_group_window_sizes;
+  std::vector<int> kv_group_slot_capacities;
   int my_mpi_rank, num_workers, num_local_schedulers, num_remote_schedulers, max_seq_length, total_num_requests;
   long long eos_token_id;
   int allocate_nvshmem_teams;
   int kv_worst_case_pages_per_request;
   void *profiler_buffer;
 
-  if (!PyArg_ParseTuple(args, "OOiiiiiiLiOOOOOi", &meta_list, &py_profiler_buffer, &my_mpi_rank, &num_workers, &num_local_schedulers, &num_remote_schedulers, &max_seq_length, &total_num_requests, &eos_token_id, &allocate_nvshmem_teams, &tensor_names_list, &tensor_ptrs_list, &py_json_path, &kv_block_sizes_list, &kv_window_sizes_list, &kv_worst_case_pages_per_request)) {
+  if (!PyArg_ParseTuple(args, "OOiiiiiiLiOOOOOOi", &meta_list, &py_profiler_buffer, &my_mpi_rank, &num_workers, &num_local_schedulers, &num_remote_schedulers, &max_seq_length, &total_num_requests, &eos_token_id, &allocate_nvshmem_teams, &tensor_names_list, &tensor_ptrs_list, &py_json_path, &kv_block_sizes_list, &kv_window_sizes_list, &kv_slot_caps_list, &kv_worst_case_pages_per_request)) {
     PyErr_SetString(PyExc_TypeError, "Invalid parameters");
     return NULL;
   }
@@ -73,6 +74,18 @@ static PyObject *init_func(PyObject *self, PyObject *args) {
       return NULL;
     }
     kv_group_window_sizes.push_back((int)ws);
+  }
+  if(!PyList_Check(kv_slot_caps_list) || PyList_Size(kv_slot_caps_list) != num_kv_groups) {
+    PyErr_SetString(PyExc_TypeError, "kv_group_slot_capacities must be a list, one entry per KV group.");
+    return NULL;
+  }
+  for(Py_ssize_t i = 0; i < num_kv_groups; i++) {
+    long cap = PyLong_AsLong(PyList_GetItem(kv_slot_caps_list, i));
+    if (cap <= 0) {
+      PyErr_Format(PyExc_ValueError, "kv_group_slot_capacities[%zd] must be a positive int", i);
+      return NULL;
+    }
+    kv_group_slot_capacities.push_back((int)cap);
   }
   if(!PyList_Check(tensor_names_list)) {
     PyErr_SetString(PyExc_TypeError, "tensor_names must be a list.");
@@ -118,7 +131,7 @@ static PyObject *init_func(PyObject *self, PyObject *args) {
     }
   }
 
-  init_persistent_kernel(meta_tensors, profiler_buffer, my_mpi_rank, num_workers, num_local_schedulers, num_remote_schedulers, max_seq_length, total_num_requests, eos_token_id, allocate_nvshmem_teams, model_tensor_names, model_tensor_ptrs, kv_group_block_sizes, kv_group_window_sizes, kv_worst_case_pages_per_request);
+  init_persistent_kernel(meta_tensors, profiler_buffer, my_mpi_rank, num_workers, num_local_schedulers, num_remote_schedulers, max_seq_length, total_num_requests, eos_token_id, allocate_nvshmem_teams, model_tensor_names, model_tensor_ptrs, kv_group_block_sizes, kv_group_window_sizes, kv_group_slot_capacities, kv_worst_case_pages_per_request);
 
   Py_RETURN_NONE;
 }
@@ -342,6 +355,10 @@ def get_compile_command(
     if "kv_event_log" in mpk.meta_tensors:
         flags = flags + [
             f"-DMPK_KV_EVENT_LOG={mpk.meta_tensors['kv_event_log'].numel()}"]
+        if os.environ.get("MPK_DEBUG_INJECT_DOUBLE_FREE") == "1":
+            # Event-log self-check: log every finished request's first page
+            # as freed twice, so the replay must fail.
+            flags = flags + ["-DMPK_DEBUG_INJECT_DOUBLE_FREE"]
     flags = flags + [f"-DMPK_MAX_SEQ_LENGTH={mpk.max_seq_length}"]
 
     if _spec_decode_enabled(mpk):
@@ -486,12 +503,13 @@ class PersistentKernel:
         # generated persistent-kernel code (attach_input stores raw pointers).
         self._torch_tensor_refs = []
         self.meta_tensors = meta_tensors
-        # Per-group snapshot buffers for in-place compaction sized by page-table span.
+        # Live pages per batch slot (fixed-slot page table).
         for _g in range(len(self.kv_groups)):
-            _snap_key = f"paged_kv_indices_snapshot_{_g}"
-            if _snap_key not in self.meta_tensors and self.mode != "online_pinned":
-                self.meta_tensors[_snap_key] = torch.empty(
-                    self._kv_indices_span(_g), dtype=torch.int32, device="cuda")
+            _np_key = f"paged_kv_num_pages_buffer_{_g}"
+            if _np_key not in self.meta_tensors:
+                self.meta_tensors[_np_key] = torch.zeros(
+                    self.max_num_batched_requests, dtype=torch.int32,
+                    device="cuda")
             # Absolute page of each segment's first entry (sliding window).
             _first_key = f"paged_kv_first_page_buffer_{_g}"
             if _first_key not in self.meta_tensors:
@@ -556,41 +574,39 @@ class PersistentKernel:
         assert self.meta_tensors["prompt_lengths"].dtype == torch.int32, f"prompt_lengths.dtype: {self.meta_tensors['prompt_lengths'].dtype}"
         assert qo_indptr_buffer.dtype == torch.int32, f"qo_indptr_buffer.dtype: {qo_indptr_buffer.dtype}"
 
+    def _kv_slot_capacities(self):
+        """Page-table entries each batch slot owns, per group. Only
+        speculative decoding feeds a decoding request more than one token."""
+        from .kvcache import slot_capacity
+        decode_tokens = (self.max_tokens_per_request
+                         if _spec_decode_enabled(self) else 1)
+        return [slot_capacity(g.block_size, self.max_seq_length,
+                              decode_tokens)
+                for g in self.kv_groups]
+
     def _kv_indices_span(self, group_id: int) -> int:
-        """Entries a group's page-table index buffer must hold: one slot per
-        page of every batched request's whole sequence."""
-        block_size = self.kv_groups[group_id].block_size
-        pages_per_seq = (self.max_seq_length + block_size - 1) // block_size
-        return max(self.max_num_pages,
-                   self.max_num_batched_requests * pages_per_seq)
+        """Entries a group's page-table index buffer must hold: a fixed
+        region per batch slot."""
+        return (self.max_num_batched_requests
+                * self._kv_slot_capacities()[group_id])
+
+    def _scheduler_window_sizes(self):
+        """Window of each group as the scheduler sees it; 0 = no recycling,
+        which only offline and online_pinned without spec decode do."""
+        recycles = (self.mode in ("offline", "online_pinned")
+                    and getattr(self.spec_decode_config, "method", None) is None)
+        return [g.window_size if recycles else 0 for g in self.kv_groups]
 
     def _check_kv_capacity(self):
         """Fail at graph-build time if the page pool cannot hold the batch
         at worst-case demand."""
         from .kvcache import pages_per_request
 
-        # Which schedulers return pages that have fallen out of a window.
-        # Any spec-decode writes/rolls back more than one token per step.
-        spec_method = getattr(self.spec_decode_config, "method", None)
-        recycles = (self.mode in ("offline", "online_pinned")
-                    and spec_method is None)
         per_group = [
-            pages_per_request(g.block_size,
-                              g.window_size if recycles else 0,
-                              self.max_seq_length,
+            pages_per_request(g.block_size, w, self.max_seq_length,
                               self.max_tokens_per_request)
-            for g in self.kv_groups
+            for g, w in zip(self.kv_groups, self._scheduler_window_sizes())
         ]
-        # online_pinned stages the page table in STATIC shared memory, which
-        # caps the pool.
-        if self.mode == "online_pinned":
-            smem = len(self.kv_groups) * self.max_num_pages * 4
-            assert smem <= 40 * 1024, (
-                f"online_pinned: {len(self.kv_groups)} group(s) x "
-                f"{self.max_num_pages} pages needs {smem / 1024:.1f} KiB of "
-                f"static shared memory, over the ~40 KiB budget. Lower the KV "
-                f"budget or raise the page size (fewer, larger pages).")
-
         # Only one request is guaranteed to fit.
         per_request = sum(per_group)
         assert per_request <= self.max_num_pages, (
@@ -607,15 +623,25 @@ class PersistentKernel:
                   f"runtime instead of failing here.")
         for _g in range(len(self.kv_groups)):
             need = self._kv_indices_span(_g)
-            for _key in (f"paged_kv_indices_buffer_{_g}",
-                         f"paged_kv_indices_snapshot_{_g}"):
+            _key = f"paged_kv_indices_buffer_{_g}"
+            buf = self.meta_tensors.get(_key)
+            if buf is not None and buf.shape[0] < need:
+                # Only the scheduler reads or writes this buffer, so a larger
+                # one can replace it before its pointer is taken (e.g. a
+                # caller that did not pass max_tokens_per_request to
+                # KVCache.build_meta_tensors).
+                print(f"[MPK] {_key}: {buf.shape[0]} entries < {need} "
+                      f"({self.max_num_batched_requests} slots x "
+                      f"{self._kv_slot_capacities()[_g]}); reallocating")
+                self.meta_tensors[_key] = torch.zeros(
+                    need, dtype=torch.int32, device=buf.device)
+            for _key in (f"paged_kv_num_pages_buffer_{_g}",
+                         f"paged_kv_first_page_buffer_{_g}"):
                 buf = self.meta_tensors.get(_key)
-                if buf is None:
-                    continue
-                assert buf.shape[0] >= need, (
-                    f"{_key} holds {buf.shape[0]} entries but the page table "
-                    f"spans {need}; pass max_seq_length to "
-                    f"KVCache.build_meta_tensors")
+                if buf is not None:
+                    assert buf.shape[0] >= self.max_num_batched_requests, (
+                        f"{_key} holds {buf.shape[0]} entries, need one per "
+                        f"batch slot ({self.max_num_batched_requests})")
 
     def _apply_test_mode_meta_defaults(self):
         # Allocate any missing meta tensors with shapes derived from the
@@ -657,7 +683,8 @@ class PersistentKernel:
                     dtype=torch.int32, device=device)
             if f"paged_kv_indices_buffer_{_g}" not in self.meta_tensors:
                 self.meta_tensors[f"paged_kv_indices_buffer_{_g}"] = torch.zeros(
-                    self.max_num_pages, dtype=torch.int32, device=device)
+                    self._kv_indices_span(_g), dtype=torch.int32,
+                    device=device)
             if f"paged_kv_last_page_len_buffer_{_g}" not in self.meta_tensors:
                 self.meta_tensors[f"paged_kv_last_page_len_buffer_{_g}"] = torch.zeros(
                     self.max_num_batched_requests,
@@ -1308,7 +1335,7 @@ class PersistentKernel:
             keys += [f"paged_kv_indptr_buffer_{g}",
                      f"paged_kv_indices_buffer_{g}",
                      f"paged_kv_last_page_len_buffer_{g}",
-                     f"paged_kv_indices_snapshot_{g}",
+                     f"paged_kv_num_pages_buffer_{g}",
                      f"paged_kv_first_page_buffer_{g}"]
         if self.mode == "online_pinned":
             keys += ["pinned_req_ready", "pinned_req_request_id",
@@ -3446,7 +3473,8 @@ class PersistentKernel:
             model_tensor_ptrs,
             "",  # Empty JSON path = use __FILE__ based path during initial compile
             [g.block_size for g in self.kv_groups],
-            [g.window_size for g in self.kv_groups],
+            self._scheduler_window_sizes(),
+            self._kv_slot_capacities(),
             self.kv_worst_case_pages_per_request,
         )
 
@@ -3538,7 +3566,8 @@ class PersistentKernel:
             model_tensor_ptrs,
             json_path,  # Pass the JSON path for kernel reuse
             [g.block_size for g in self.kv_groups],
-            [g.window_size for g in self.kv_groups],
+            self._scheduler_window_sizes(),
+            self._kv_slot_capacities(),
             self.kv_worst_case_pages_per_request,
         )
 

@@ -70,7 +70,10 @@ __device__ __forceinline__ void multitoken_paged_attention_hopper_impl(
     void *qkv_ptr,
     void *output_ptr,
     void *lse = nullptr,
-    int kv_idx = 0) {
+    int kv_idx = 0,
+    // Live pages per slot (fixed-slot page table): the segment ends at
+    // indptr[i] + num_pages[i]. nullptr = dense CSR, ends at indptr[i + 1].
+    int const *paged_kv_num_pages_buffer_ptr = nullptr) {
   constexpr int NUM_QO_PER_KV = NUM_QO_HEADS / NUM_KV_HEADS;
 
   constexpr int KV_TILE_SIZE = KV_TILE_HOPPER;
@@ -103,7 +106,10 @@ __device__ __forceinline__ void multitoken_paged_attention_hopper_impl(
   int const num_tokens = last_token_pos - first_token_pos;
 
   int const first_page_pos = paged_kv_indptr_buffer_ptr[request_id];
-  int const last_page_pos = paged_kv_indptr_buffer_ptr[request_id + 1];
+  int const last_page_pos =
+      paged_kv_num_pages_buffer_ptr != nullptr
+          ? first_page_pos + paged_kv_num_pages_buffer_ptr[request_id]
+          : paged_kv_indptr_buffer_ptr[request_id + 1];
   int const num_pages = last_page_pos - first_page_pos;
   int const global_seq_len = (num_pages - 1) * PAGE_SIZE +
                              paged_kv_last_page_len_buffer_ptr[request_id];
@@ -120,6 +126,11 @@ __device__ __forceinline__ void multitoken_paged_attention_hopper_impl(
 
   // Load the paged KV indices into shared memory
   __shared__ __align__(16) int page_indices[MAX_PAGES_PER_REQUEST];
+  // TODO: the 128-bit loads below need paged_kv_indices_buffer_ptr +
+  // first_page_pos to be 16-byte aligned. Slot regions start aligned
+  // (slot capacity is a multiple of 4), but a sliding window's first live
+  // page can be any entry; handle an unaligned head before enabling
+  // windowed groups on Hopper. Untested on Hopper hardware.
 #pragma unroll
   for (int i = threadIdx.x; i < num_pages * sizeof(int) / 16;
        i += NUM_THREADS) {

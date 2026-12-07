@@ -9,7 +9,7 @@ import torch
 
 from mirage.mpk.kvcache import (KVSpec, KVStream, KVMode, build_kv_cache,
                                 plan_kv_groups, pages_per_request)
-from mirage.mpk.kvcache.kv_planner import growing_waste
+from mirage.mpk.kvcache.kv_planner import _request_waste, BOUNDED_BLOCK_SIZE, growing_waste
 
 
 class _StubMPK:
@@ -239,41 +239,99 @@ def test_three_buckets_and_a_split_state_class():
 
 
 def test_full_caches_set_the_block_and_fill_it():
-    """The full-lifetime class decides the block: it is the full caches'
-    page scaled up to hold the largest other class, so they waste nothing
-    at any context length (DeepSeek-V4-shaped: c4+idx+c128 at 512 tokens,
-    the window cache in one group beside them)."""
+    """The full-lifetime class decides the block: B is a multiple of the full
+    caches' page, so they waste nothing at any context length, and they
+    always form one group. DeepSeek-V4-shaped: among the multiples, the one
+    that wastes least per request is the full caches' smallest legal page
+    (128 tokens, as the c128 cache requires), with the window cache split
+    into blocks of that size; it beats the old cap-driven choice (one window
+    group beside the full caches at 512 tokens)."""
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         plan = plan_kv_groups(_dsv4_specs(), block_size=64)
-    assert len(plan.groups) == 2
-    full = next(g for g in plan.groups if g.window_size == 0)
-    assert full.block_size == 512 and full.used_bytes == plan.block_bytes
+        old = plan_kv_groups(_dsv4_specs(), block_size=64,
+                             block_bytes=4 * plan.block_bytes)
+    full = [g for g in plan.groups if g.window_size == 0]
+    assert len(full) == 1
+    assert full[0].block_size == 128 and full[0].used_bytes == plan.block_bytes
     assert growing_waste(plan) == 0.0
+    assert _request_waste(plan) < _request_waste(old)
 
 
-def test_max_tokens_per_page_splits_a_large_state_class():
-    """Kimi-shaped: 21 KDA states of 2.07 MiB beside 6 MLA layers. Letting
-    MLA fill a block that holds all states would need ~6.6K tokens per page;
-    the cap (2048) forbids it, so the states must be split. The planner
-    then picks the block that wastes least: 15 MLA tiles (960 tokens) hold
-    exactly 3 states, against 6 states plus 1.8 MiB spare at the cap."""
-    specs = [KVSpec("kda", per_entry_bytes=2170880,
-                    layer_ids=tuple(range(21)), bounded=True),
-             KVSpec("mla", per_entry_bytes=1152, layer_ids=tuple(range(21, 27)))]
+def test_least_waste_block_splits_a_large_state_class():
+    """Kimi-Linear (HF config: 20 KDA layers, 7 MLA layers at 4, 8, ..., 27,
+    1-indexed): states of 2.07 MiB beside MLA pages of 1,152 B per token. A
+    block holding all states would need thousands of MLA tokens per page,
+    whose last page costs far more than it saves; one state per block (320
+    tokens) makes 21 groups and wastes more. The least waste is four states
+    per block: 1,088 MLA tokens per page and 6 groups."""
+    mla_layers = (3, 7, 11, 15, 19, 23, 26)
+    kda_layers = tuple(i for i in range(27) if i not in mla_layers)
+    specs = [KVSpec("kda", per_entry_bytes=2170880, layer_ids=kda_layers, bounded=True),
+             KVSpec("mla", per_entry_bytes=1152, layer_ids=mla_layers)]
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
         plan = plan_kv_groups(specs, block_size=64)
-        loose = plan_kv_groups(specs, block_size=64, max_tokens_per_page=8192)
+        one_state = plan_kv_groups(specs, block_size=64, block_bytes=5 * 7 * 64 * 1152)
+        capped = plan_kv_groups(specs, block_size=64, max_tokens_per_page=256)
     mla = next(g for g in plan.groups if g.stream_name == "mla")
-    assert mla.block_size == 960 and mla.used_bytes == plan.block_bytes
+    assert mla.block_size == 1088 and mla.used_bytes == plan.block_bytes
     kda = [g for g in plan.groups if g.stream_name == "kda"]
-    assert [len(g.members) for g in kda] == [3] * 7
-    assert sorted(m.layer_id for g in kda for m in g.members) == list(range(21))
-    spare = sum(plan.block_bytes - g.used_bytes for g in kda)
-    assert spare < 0.02 * 21 * 2170880
-    # without the cap binding, every class is one group
-    assert len(loose.groups) == 2
+    assert [len(g.members) for g in kda] == [4] * 5
+    assert sorted(m.layer_id for g in kda for m in g.members) == list(kda_layers)
+    assert len(one_state.groups) == 21
+    assert _request_waste(plan) < _request_waste(one_state)
+    # a caller's cap still bounds the full pages
+    assert all(g.block_size <= 256 for g in capped.groups
+               if g.block_size < BOUNDED_BLOCK_SIZE)
+
+
+def test_min_tokens_per_page_raises_the_full_page():
+    """gpt-oss-shaped: 12 window layers (128 tokens) and 12 full layers of
+    equal entries. The window class is no larger than the full class, so the
+    only candidate is the smallest block (64-token full pages). A floor of
+    256 tokens moves the full caches to 256-token pages, still filling every
+    block exactly, and the window group scales with them."""
+    win = tuple(range(0, 24, 2))
+    full = tuple(range(1, 24, 2))
+    specs = [KVSpec("sliding", per_entry_bytes=4096, layer_ids=win, window_size=128),
+             KVSpec("full", per_entry_bytes=4096, layer_ids=full)]
+    base = plan_kv_groups(specs, block_size=64)
+    big = plan_kv_groups(specs, block_size=64, min_tokens_per_page=256)
+    t_full = lambda p: next(g.block_size for g in p.groups if not g.window_size)
+    assert t_full(base) == 64 and t_full(big) == 256
+    assert big.block_bytes == 4 * base.block_bytes
+    assert growing_waste(big) == 0.0
+    assert all(g.used_bytes == big.block_bytes for g in big.groups)
+    # unset is the default plan; a floor above the cap or with block_bytes is refused
+    assert plan_kv_groups(specs, block_size=64, min_tokens_per_page=None) == base
+    for kw in (dict(min_tokens_per_page=512, max_tokens_per_page=256),
+               dict(min_tokens_per_page=256, block_bytes=base.block_bytes)):
+        try:
+            plan_kv_groups(specs, block_size=64, **kw)
+        except ValueError:
+            continue
+        raise AssertionError(f"accepted {kw}")
+
+
+def test_window_class_larger_than_the_full_class():
+    """Gemma-3-shaped: 52 window layers (1,024 tokens) and 10 full layers of
+    equal entries. Fitting the whole window class in one block needs 5.2 full
+    pages, rounded up to 6, leaving 13% of every window block empty; the
+    planner instead keeps the full caches' smallest page and packs the window
+    layers ten to a block, which wastes far less per request."""
+    loc = tuple(i for i in range(62) if i % 6 != 5)
+    glob = tuple(i for i in range(62) if i % 6 == 5)
+    specs = [KVSpec("local", per_entry_bytes=8192, layer_ids=loc, window_size=1024),
+             KVSpec("global", per_entry_bytes=8192, layer_ids=glob)]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        plan = plan_kv_groups(specs, block_size=64)
+        one_group = plan_kv_groups(specs, block_size=64,
+                                   block_bytes=6 * 10 * 64 * 8192)
+    full = [g for g in plan.groups if g.window_size == 0]
+    assert len(full) == 1 and full[0].block_size == 64
+    assert _request_waste(plan) < 0.5 * _request_waste(one_group)
 
 
 def test_block_bytes_override():

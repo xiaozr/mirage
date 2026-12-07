@@ -685,7 +685,8 @@ int TaskRegister::register_paged_attention_task(
   code.e("    task_desc->input_ptrs[5],");
   code.e("    task_desc->input_ptrs[6],");
   code.e("    1e-6f,");
-  code.e("    1e-6f);");
+  code.e("    1e-6f,");
+  code.e("    runtime_config.paged_kv_num_pages_buffer[$]);", group_id);
   return register_task_variant(TASK_PAGED_ATTENTION_1, code.to_string());
 }
 
@@ -1557,7 +1558,8 @@ int TaskRegister::register_paged_attention_hopper_task(
   code.e("    task_desc->input_ptrs[0],");
   code.e("    task_desc->output_ptrs[0],");
   code.e("    nullptr,"); // lse, not used for non-split KV tasks
-  code.e("    0);");      // kv_idx, not used for non-split KV tasks
+  code.e("    0,");      // kv_idx, not used for non-split KV tasks
+  code.e("    runtime_config.paged_kv_num_pages_buffer[$]);", group_id);
 
   return register_task_variant(TASK_PAGED_ATTENTION_HOPPER, code.to_string());
 }
@@ -2443,7 +2445,8 @@ int TaskRegister::register_paged_attention_sm100_task(
   code.e("    $f,", qk_eps);
   code.e("    $f,", qk_eps);
   code.e("    $,", has_sink ? "task_desc->input_ptrs[7]" : "nullptr");
-  code.e("    runtime_config.paged_kv_first_page_buffer[$]);", group_id);
+  code.e("    runtime_config.paged_kv_first_page_buffer[$],", group_id);
+  code.e("    runtime_config.paged_kv_num_pages_buffer[$]);", group_id);
   return register_task_variant(TASK_ATTN_SM100, code.to_string());
 }
 
@@ -4042,7 +4045,8 @@ int TaskRegister::register_paged_attention_split_kv_sm100_task(
   code.e("    1e-6f,");
   code.e("    1e-6f,");
   code.e("    task_desc->output_ptrs[0],");
-  code.e("    task_desc->task_metadata.kv_idx);");
+  code.e("    task_desc->task_metadata.kv_idx,");
+  code.e("    runtime_config.paged_kv_num_pages_buffer[$]);", group_id);
   return register_task_variant(TASK_PAGED_ATTENTION_SPLIT_KV_SM100,
                                code.to_string());
 }
@@ -4104,7 +4108,8 @@ int TaskRegister::register_paged_attention_split_kv_merge_sm100_task(
   code.e("    runtime_config.paged_kv_last_page_len_buffer[$],", group_id);
   code.e("    task_desc->task_metadata.request_id,");
   code.e("    task_desc->output_ptrs[0],");
-  code.e("    task_desc->task_metadata.merge_task_offset);");
+  code.e("    task_desc->task_metadata.merge_task_offset,");
+  code.e("    runtime_config.paged_kv_num_pages_buffer[$]);", group_id);
   return register_task_variant(TASK_PAGED_ATTENTION_SPLIT_KV_MERGE_SM100,
                                code.to_string());
 }
@@ -4160,7 +4165,11 @@ int TaskRegister::register_mla_decode_sm100_task(
   }
   code.e("  int fp_ = runtime_config.paged_kv_indptr_buffer[$][bi_];",
          group_id);
-  code.e("  int lp_ = runtime_config.paged_kv_indptr_buffer[$][bi_ + 1];",
+  code.e("  int lp_ = runtime_config.paged_kv_num_pages_buffer[$] != nullptr "
+         "? fp_ + runtime_config.paged_kv_num_pages_buffer[$][bi_] "
+         ": runtime_config.paged_kv_indptr_buffer[$][bi_ + 1];",
+         group_id,
+         group_id,
          group_id);
   code.e("  int kv_len_ = (lp_ - fp_ - 1) * "
          "runtime_config.kv_group_block_sizes[$] + "
@@ -4329,7 +4338,11 @@ int TaskRegister::register_mla_prefill_sm100_task(
   code.e("  int qo_fp_ = runtime_config.qo_indptr_buffer[bi_];");
   code.e("  int fp_ = runtime_config.paged_kv_indptr_buffer[$][bi_];",
          group_id);
-  code.e("  int lp_ = runtime_config.paged_kv_indptr_buffer[$][bi_ + 1];",
+  code.e("  int lp_ = runtime_config.paged_kv_num_pages_buffer[$] != nullptr "
+         "? fp_ + runtime_config.paged_kv_num_pages_buffer[$][bi_] "
+         ": runtime_config.paged_kv_indptr_buffer[$][bi_ + 1];",
+         group_id,
+         group_id,
          group_id);
   code.e("  int S_ = (lp_ - fp_ - 1) * "
          "runtime_config.kv_group_block_sizes[$] + "
@@ -4436,7 +4449,11 @@ int TaskRegister::register_mla_mtp_decode_sm100_task(
   code.e("  int bi_ = task_desc->task_metadata.merge_task_offset;");
   code.e("  int fp_ = runtime_config.paged_kv_indptr_buffer[$][bi_];",
          group_id);
-  code.e("  int lp_ = runtime_config.paged_kv_indptr_buffer[$][bi_ + 1];",
+  code.e("  int lp_ = runtime_config.paged_kv_num_pages_buffer[$] != nullptr "
+         "? fp_ + runtime_config.paged_kv_num_pages_buffer[$][bi_] "
+         ": runtime_config.paged_kv_indptr_buffer[$][bi_ + 1];",
+         group_id,
+         group_id,
          group_id);
   code.e("  int kv_len_ = (lp_ - fp_ - 1) * "
          "runtime_config.kv_group_block_sizes[$] + "
@@ -4603,7 +4620,8 @@ int TaskRegister::register_paged_attention_split_kv_hopper_task(
   code.e("    task_desc->input_ptrs[0],");
   code.e("    task_desc->output_ptrs[1],"); // output_tmp
   code.e("    task_desc->output_ptrs[0],"); // lse
-  code.e("    task_desc->task_metadata.kv_idx);");
+  code.e("    task_desc->task_metadata.kv_idx,");
+  code.e("    runtime_config.paged_kv_num_pages_buffer[$]);", group_id);
   return register_task_variant(TASK_PAGED_ATTENTION_SPLIT_KV_HOPPER,
                                code.to_string());
 }
@@ -4909,7 +4927,11 @@ int TaskRegister::register_mla_kv_gather_sm100_task(
   code.e("  int qo_fp_ = runtime_config.qo_indptr_buffer[bi_];");
   code.e("  int fp_ = runtime_config.paged_kv_indptr_buffer[$][bi_];",
          group_id);
-  code.e("  int lp_ = runtime_config.paged_kv_indptr_buffer[$][bi_ + 1];",
+  code.e("  int lp_ = runtime_config.paged_kv_num_pages_buffer[$] != nullptr "
+         "? fp_ + runtime_config.paged_kv_num_pages_buffer[$][bi_] "
+         ": runtime_config.paged_kv_indptr_buffer[$][bi_ + 1];",
+         group_id,
+         group_id,
          group_id);
   code.e("  int S_ = (lp_ - fp_ - 1) * "
          "runtime_config.kv_group_block_sizes[$] + "
@@ -4942,7 +4964,8 @@ int TaskRegister::register_mla_kv_gather_sm100_task(
   code.e("    runtime_config.paged_kv_indptr_buffer[$],", group_id);
   code.e("    runtime_config.paged_kv_indices_buffer[$],", group_id);
   code.e("    runtime_config.paged_kv_last_page_len_buffer[$],", group_id);
-  code.e("    task_desc->task_metadata.request_id);");
+  code.e("    task_desc->task_metadata.request_id,");
+  code.e("    runtime_config.paged_kv_num_pages_buffer[$]);", group_id);
   code.e("}");
   return register_task_variant(TASK_MLA_KV_GATHER_SM100, code.to_string());
 }
@@ -5006,7 +5029,8 @@ int TaskRegister::register_mla_kv_gather_split_sm100_task(
   code.e("    runtime_config.paged_kv_indptr_buffer[$],", group_id);
   code.e("    runtime_config.paged_kv_indices_buffer[$],", group_id);
   code.e("    runtime_config.paged_kv_last_page_len_buffer[$],", group_id);
-  code.e("    task_desc->task_metadata.request_id);");
+  code.e("    task_desc->task_metadata.request_id,");
+  code.e("    runtime_config.paged_kv_num_pages_buffer[$]);", group_id);
   code.e("}");
   return register_task_variant(TASK_MLA_KV_GATHER_SPLIT_SM100,
                                code.to_string());
@@ -5219,7 +5243,11 @@ int TaskRegister::register_mla_mtp_decode_tp2_sm100_task(
   code.e("  int bi_ = task_desc->task_metadata.request_id;");
   code.e("  int fp_ = runtime_config.paged_kv_indptr_buffer[$][bi_];",
          group_id);
-  code.e("  int lp_ = runtime_config.paged_kv_indptr_buffer[$][bi_ + 1];",
+  code.e("  int lp_ = runtime_config.paged_kv_num_pages_buffer[$] != nullptr "
+         "? fp_ + runtime_config.paged_kv_num_pages_buffer[$][bi_] "
+         ": runtime_config.paged_kv_indptr_buffer[$][bi_ + 1];",
+         group_id,
+         group_id,
          group_id);
   code.e("  int kv_len_ = (lp_ - fp_ - 1) * "
          "runtime_config.kv_group_block_sizes[$] + "
@@ -5314,7 +5342,11 @@ int TaskRegister::register_mla_mtp_decode_tp4_sm100_task(
   code.e("  int bi_ = task_desc->task_metadata.request_id;");
   code.e("  int fp_ = runtime_config.paged_kv_indptr_buffer[$][bi_];",
          group_id);
-  code.e("  int lp_ = runtime_config.paged_kv_indptr_buffer[$][bi_ + 1];",
+  code.e("  int lp_ = runtime_config.paged_kv_num_pages_buffer[$] != nullptr "
+         "? fp_ + runtime_config.paged_kv_num_pages_buffer[$][bi_] "
+         ": runtime_config.paged_kv_indptr_buffer[$][bi_ + 1];",
+         group_id,
+         group_id,
          group_id);
   code.e("  int kv_len_ = (lp_ - fp_ - 1) * "
          "runtime_config.kv_group_block_sizes[$] + "
@@ -5412,7 +5444,11 @@ int TaskRegister::register_mla_mtp_decode_tp8_sm100_task(
   code.e("  int bi_ = task_desc->task_metadata.request_id;");
   code.e("  int fp_ = runtime_config.paged_kv_indptr_buffer[$][bi_];",
          group_id);
-  code.e("  int lp_ = runtime_config.paged_kv_indptr_buffer[$][bi_ + 1];",
+  code.e("  int lp_ = runtime_config.paged_kv_num_pages_buffer[$] != nullptr "
+         "? fp_ + runtime_config.paged_kv_num_pages_buffer[$][bi_] "
+         ": runtime_config.paged_kv_indptr_buffer[$][bi_ + 1];",
+         group_id,
+         group_id,
          group_id);
   code.e("  int kv_len_ = (lp_ - fp_ - 1) * "
          "runtime_config.kv_group_block_sizes[$] + "

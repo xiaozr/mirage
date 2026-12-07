@@ -94,6 +94,22 @@ def pages_per_request(block_size: int, window_size: int, max_seq_length: int,
     return worst
 
 
+def slot_capacity(block_size: int, max_seq_length: int,
+                  max_tokens_per_request: int = 1) -> int:
+    """Page-table entries one batch slot owns in a group.
+
+    The scheduler keeps absolute page p of slot i at entry i * capacity + p,
+    so a slot must reach the last page any request can touch: a prompt is
+    at most max_seq_length tokens, and a decoding request has step <=
+    max_seq_length - 2 and adds ``max_tokens_per_request`` tokens (1 unless
+    speculative decoding feeds it several). Rounded up to 4 entries so every
+    region starts 16-byte aligned (the Hopper kernel loads indices as
+    uint128)."""
+    last_token = max(max_seq_length, max_seq_length - 2 + max_tokens_per_request)
+    pages = (last_token + block_size - 1) // block_size
+    return (pages + 3) // 4 * 4
+
+
 @dataclass
 class KVCache:
     """Planner output. Owns the pool once materialized; ``attach(mpk,
@@ -216,29 +232,28 @@ class KVCache:
     def build_meta_tensors(self, *, max_seq_length: int,
                            max_num_pages: Optional[int] = None,
                            max_num_batched_requests: int = 1,
+                           max_tokens_per_request: int = 1,
                            dtype=torch.int32, device: str = "cuda"):
-        """Page-table buffers (indptr / indices / last_page_len / first_page)
-        per group, for PersistentKernel's meta_tensors.
+        """Page-table buffers (indptr / indices / last_page_len / num_pages /
+        first_page) per group, for PersistentKernel's meta_tensors.
 
-        A sliding window drops pages from a segment's front; first_page is
-        the absolute page the segment starts at.
+        Each batch slot owns a fixed region of ``slot_capacity`` index
+        entries; a sliding window drops pages from a segment's front and
+        first_page is the absolute page the segment starts at.
         """
-        max_num_pages = self._pool_pages(max_num_pages)
+        self._pool_pages(max_num_pages)
         out = {}
         for g_id, g in enumerate(self.groups):
-            span = max(max_num_pages,
-                       max_num_batched_requests
-                       * ((max_seq_length + g.block_size - 1) // g.block_size))
+            span = max_num_batched_requests * slot_capacity(
+                g.block_size, max_seq_length, max_tokens_per_request)
             out[f"paged_kv_indptr_buffer_{g_id}"] = torch.zeros(
                 max_num_batched_requests + 1, dtype=dtype, device=device)
             out[f"paged_kv_indices_buffer_{g_id}"] = torch.zeros(
                 span, dtype=dtype, device=device)
             out[f"paged_kv_last_page_len_buffer_{g_id}"] = torch.zeros(
                 max_num_batched_requests, dtype=dtype, device=device)
-            # Compaction's scratch copy of the index buffer; same span since
-            # online_pinned mode allocates nothing of its own.
-            out[f"paged_kv_indices_snapshot_{g_id}"] = torch.zeros(
-                span, dtype=dtype, device=device)
+            out[f"paged_kv_num_pages_buffer_{g_id}"] = torch.zeros(
+                max_num_batched_requests, dtype=dtype, device=device)
             out[f"paged_kv_first_page_buffer_{g_id}"] = torch.zeros(
                 max_num_batched_requests, dtype=dtype, device=device)
         return out

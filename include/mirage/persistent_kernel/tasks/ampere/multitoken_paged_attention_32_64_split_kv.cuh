@@ -66,7 +66,10 @@ __device__ __forceinline__ void
         float q_eps,
         float k_eps,
         void *lse,
-        int kv_idx) {
+        int kv_idx,
+        // Live pages per slot (fixed-slot page table): the segment ends at
+        // indptr[i] + num_pages[i]. nullptr = dense CSR, ends at indptr[i + 1].
+        int const *paged_kv_num_pages_buffer_ptr = nullptr) {
 
   if (threadIdx.x >= 128) {
     return;
@@ -120,7 +123,10 @@ __device__ __forceinline__ void
   // before the request is processed, while the real data is copied into the
   // corresponding pages after that
   int const first_page_pos = paged_kv_indptr_buffer_ptr[request_id];
-  int const last_page_pos = paged_kv_indptr_buffer_ptr[request_id + 1];
+  int const last_page_pos =
+      paged_kv_num_pages_buffer_ptr != nullptr
+          ? first_page_pos + paged_kv_num_pages_buffer_ptr[request_id]
+          : paged_kv_indptr_buffer_ptr[request_id + 1];
   int const num_pages = last_page_pos - first_page_pos;
   int seq_len = (num_pages - 1) * PAGE_SIZE +
                 paged_kv_last_page_len_buffer_ptr[request_id];

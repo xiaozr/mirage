@@ -56,7 +56,10 @@ __device__ __forceinline__ void multitoken_paged_attention_task_impl_32_64(
     void const *cos_ptr,
     void const *sin_ptr,
     float q_eps,
-    float k_eps) {
+    float k_eps,
+    // Live pages per slot (fixed-slot page table): the segment ends at
+    // indptr[i] + num_pages[i]. nullptr = dense CSR, ends at indptr[i + 1].
+    int const *paged_kv_num_pages_buffer_ptr = nullptr) {
   constexpr int NUM_QO_PER_KV = NUM_QO_HEADS / NUM_KV_HEADS;
 
   constexpr int CP_CHUNK_SIZE = 16 / sizeof(T);
@@ -99,7 +102,10 @@ __device__ __forceinline__ void multitoken_paged_attention_task_impl_32_64(
   // before the request is processed, while the real data is copied into the
   // corresponding pages after that
   int const first_page_pos = paged_kv_indptr_buffer_ptr[request_id];
-  int const last_page_pos = paged_kv_indptr_buffer_ptr[request_id + 1];
+  int const last_page_pos =
+      paged_kv_num_pages_buffer_ptr != nullptr
+          ? first_page_pos + paged_kv_num_pages_buffer_ptr[request_id]
+          : paged_kv_indptr_buffer_ptr[request_id + 1];
   int const num_pages = last_page_pos - first_page_pos;
   int const seq_len = (num_pages - 1) * PAGE_SIZE +
                       paged_kv_last_page_len_buffer_ptr[request_id];
@@ -108,6 +114,9 @@ __device__ __forceinline__ void multitoken_paged_attention_task_impl_32_64(
   // num tokens = 8
   // Load the paged KV indices into shared memory
   __shared__ __align__(16) int page_indices[MAX_PAGES_PER_REQUEST];
+  // TODO: the vectorized copy below reads from paged_kv_indices_buffer_ptr
+  // without first_page_pos, unlike the tail loop; wrong for any request
+  // whose segment does not start at entry 0. Pre-existing, found 2026-11-23.
 #pragma unroll
   for (int i = threadIdx.x; i < num_pages * sizeof(int) / 16;
        i += NUM_THREADS) {

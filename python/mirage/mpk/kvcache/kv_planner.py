@@ -200,6 +200,7 @@ def _plan_with_no_paged_streams(target_page_bytes: Optional[int] = None,
                                 row_bytes: Optional[dict] = None,
                                 block_bytes: Optional[int] = None,
                                 max_tokens_per_page: Optional[int] = None,
+                                min_tokens_per_page: Optional[int] = None,
                                 reference_length: Optional[int] = None,
                                 max_tokens_per_request: int = 1
                                 ) -> KVCache:
@@ -216,16 +217,17 @@ def _plan_with_no_paged_streams(target_page_bytes: Optional[int] = None,
 # Every member page starts on this boundary inside a block.
 MEMBER_ALIGN = 16
 
-# Default cap on the tokens one page of a growing group covers: it bounds the
-# last, partly filled page of each request (and, later, prefix-cache reuse
-# granularity).
-DEFAULT_MAX_TOKENS_PER_PAGE = 2048
+# No default cap on the tokens one page covers: the planner charges the last,
+# partly filled page of the full group to each candidate block directly
+# (``_request_waste``), so it needs no cap to keep that page small. A caller
+# may still pass ``max_tokens_per_page``, e.g. to bound prefix-reuse
+# granularity.
+DEFAULT_MAX_TOKENS_PER_PAGE = None
 
-# Candidate blocks whose fixed waste is within this fraction of the least are
-# treated as equal, and the one with fewer groups wins: equal waste recurs at
-# multiples (a block of 3 states wastes what three blocks of 1 do), and the
-# 16-byte alignment should not decide between them.
-FIXED_WASTE_TIE = 0.01
+# The planner takes the candidate block with the least waste per request,
+# and the fewest groups among equal ones. It used to accept a little more
+# waste for fewer groups or larger full pages, to shorten the step boundary;
+# with fixed per-slot block tables the boundary barely depends on either.
 
 # A growing (full-lifetime) group that leaves more than this share of its
 # blocks unused is reported: that share is lost at every context length.
@@ -331,6 +333,7 @@ def plan_kv_groups(
     reference_length: Optional[int] = None,
     block_bytes: Optional[int] = None,
     max_tokens_per_page: Optional[int] = None,
+    min_tokens_per_page: Optional[int] = None,
     max_tokens_per_request: int = 1,
 ) -> KVCache:
     """Turn KVSpec declarations into a block-major KVCache.
@@ -350,21 +353,24 @@ def plan_kv_groups(
        ordered by layer.
     2. Block size B: ``block_bytes`` if given. Otherwise B = r x m, r the
        bytes of the whole full class at T, so the full caches fill every
-       block. m ranges over 1 .. min(ceil(S / r), max_tokens_per_page / T),
-       S the largest other class: past ceil(S / r) every class already fits
-       one group. If the cap does not bind, m = ceil(S / r) and every class
-       is one group. If it binds, some class must be split, and the planner
-       takes the m whose window and state groups waste the fewest bytes per
-       request (``_fixed_waste``); within 1% of that, the one with the
-       fewest groups. B never goes
-       below the largest member page. Without a full class, B is the
-       largest class.
+       block. m ranges over 1 .. ceil(S / r), S the largest other class
+       (past that, every class already fits one group), optionally capped by
+       ``max_tokens_per_page``. ``min_tokens_per_page`` raises the lower end
+       (and, if needed, the upper end) so that the full caches cover at
+       least that many tokens per page: fewer page-table entries per
+       request, at the cost of a larger last page. For each m the planner packs and scales
+       (steps 3-4) and charges the plan its waste per request
+       (``_request_waste``): the part of the window and state groups' blocks
+       they leave empty, plus half a full page on average for the last page
+       of the full group. It takes the m with the least waste, and the
+       fewest groups among equal ones. B never goes below the largest member page.
+       Without a full class, B is the largest class.
     3. Groups: each bucket is packed greedily, a layer at a time, into
        blocks of B bytes; if some layer is larger than B, the bucket is
        packed cache by cache instead.
     4. Each group scales its tokens per page by the largest integer f that
-       still fits B and keeps T x f <= max_tokens_per_page (f = 1 for a
-       bounded state).
+       still fits B (and the cap, if one is given; f = 1 for a bounded
+       state).
 
     ``reference_length`` and ``row_bytes`` are accepted for compatibility
     and ignored; ``target_page_bytes`` is a slot-major knob and is refused.
@@ -379,6 +385,16 @@ def plan_kv_groups(
             "give block_size (tokens) or block_bytes")
     block_size = block_size or 64
     t_max = max_tokens_per_page or DEFAULT_MAX_TOKENS_PER_PAGE
+    if t_max is None:
+        t_max = 1 << 30
+    if min_tokens_per_page is not None:
+        if block_bytes is not None:
+            raise ValueError("give at most one of block_bytes and "
+                             "min_tokens_per_page")
+        if min_tokens_per_page > t_max:
+            raise ValueError(
+                f"min_tokens_per_page={min_tokens_per_page} exceeds "
+                f"max_tokens_per_page={t_max}")
     order_of = {s.name: i for i, s in enumerate(specs)}
 
     tiles = {s.name: (s.block_size_multiple_of if s.block_size_multiple_of
@@ -471,25 +487,34 @@ def plan_kv_groups(
     elif growing:
         full = growing[0]
         T = full["key"][0]
-        r = sum(full["pages"])
         others = [sum(b["pages"]) for b in buckets if b is not full]
-        S = max(others, default=r)
+        S = max(others, default=sum(full["pages"]))
         m_cap = max(t_max // T, 1)
+        m_lo = 1
+        if min_tokens_per_page is not None:
+            m_lo = min(-(-min_tokens_per_page // T), m_cap)
         m_hi = 1
         while m_hi < m_cap and _scaled_bytes(full["raw"], m_hi) < S:
             m_hi += 1
-        # Search only when the cap binds: then the largest other class must
-        # be split anyway, and how tightly the split fits depends on m.
-        # Otherwise every class fits one group at m_hi, which is kept.
-        capped = _scaled_bytes(full["raw"], m_hi) < S
-        cands = []
-        for m in (range(1, m_hi + 1) if capped else (m_hi,)):
+        m_hi = max(m_hi, m_lo)
+        # Every m up to the one where each class fits a single group: the
+        # waste of the window and state groups is a sawtooth in m, and the
+        # full group's last page grows with it, so neither end is best in
+        # general. Stop early once half a full page alone exceeds the best.
+        cands, best = [], None
+        for m in range(m_lo, m_hi + 1):
             B = _scaled_bytes(full["raw"], m)
             if B < largest_page:
                 continue
+            if best is not None and B / 2 > best:
+                break
             plan = build(B)
-            cands.append((_fixed_waste(plan, max_tokens_per_request),
-                          len(plan.groups), m, plan))
+            w = _request_waste(plan, max_tokens_per_request)
+            best = w if best is None else min(best, w)
+            t_full = max(g.block_size for g in plan.groups
+                         if not g.window_size
+                         and g.block_size < BOUNDED_BLOCK_SIZE)
+            cands.append((w, -t_full, len(plan.groups), plan))
         if not cands:
             B = largest_page
             warnings.warn(
@@ -499,14 +524,22 @@ def plan_kv_groups(
                 stacklevel=2)
             plan = build(B)
         else:
-            least = min(c[0] for c in cands)
-            near = [c for c in cands
-                    if c[0] <= least * (1 + FIXED_WASTE_TIE) + MEMBER_ALIGN]
-            plan = min(near, key=lambda c: (c[1], c[0]))[3]
+            plan = min(cands, key=lambda c: (c[0], c[2], c[1]))[3]
     else:
         plan = build(max(sum(b["pages"]) for b in buckets))
     _warn_if_growing_waste(plan)
     return plan
+
+
+def _request_waste(plan: KVCache, max_tokens_per_request: int = 1) -> float:
+    """Bytes per request a plan reserves but leaves empty, independent of the
+    request's length: the window and state groups' share (``_fixed_waste``)
+    plus, for each full group, half a page on average for its last, partly
+    filled page."""
+    half_pages = sum(g.used_bytes / 2 for g in plan.groups
+                     if not g.window_size
+                     and g.block_size < BOUNDED_BLOCK_SIZE)
+    return _fixed_waste(plan, max_tokens_per_request) + half_pages
 
 
 def _fixed_waste(plan: KVCache, max_tokens_per_request: int = 1) -> float:
@@ -574,11 +607,21 @@ class KVEventLog:
     @staticmethod
     def replay(log: torch.Tensor, num_groups: int):
         """Replay the log; assert no double-alloc, no free of an unowned
-        page, and nothing live at the end. Returns {"iterations",
-        "compactions", "per_group": [{"allocs", "frees"}]}."""
+        page, and nothing live at the end. Pages are also tracked per batch
+        slot: a FREE must come from the slot that holds the page, and a MOVE
+        carries every group's pages from the old slot into an empty new one.
+        Returns {"iterations", "compactions", "per_group": [{"allocs",
+        "frees"}]}."""
         events = log.cpu().tolist()
         count = events[0]
+        # The kernel stops appending once the buffer is full; a truncated log
+        # would hide both leaks and double allocations.
+        assert 4 * count + 4 < len(events), (
+            f"event log full ({count} events): enlarge it, the replay would "
+            "be incomplete")
         live = [set() for _ in range(num_groups)]
+        owner = {}   # page -> group: every group draws from one shared pool
+        slot_pages = {}  # (group, slot) -> pages that slot holds
         stats = [{"allocs": 0, "frees": 0} for _ in range(num_groups)]
         iterations = 0
         compactions = 0
@@ -588,20 +631,35 @@ class KVEventLog:
                 iterations += 1
                 continue
             if etype == 4:
+                src, dst = _req, page
+                for gg in range(num_groups):
+                    assert not slot_pages.get((gg, dst)), (
+                        f"event {i}: slot {src} moved into slot {dst}, which "
+                        f"still holds group {gg} pages "
+                        f"{sorted(slot_pages[(gg, dst)])}")
+                    slot_pages[(gg, dst)] = slot_pages.pop((gg, src), set())
                 compactions += 1
                 continue
             assert 0 <= g < num_groups, f"event {i}: group_id {g} out of range"
             if etype == 1:
-                assert page not in live[g], (
-                    f"group {g}: page {page} allocated twice with no free "
-                    "in between")
+                assert page not in owner, (
+                    f"group {g}: page {page} allocated while group "
+                    f"{owner.get(page)} still holds it")
+                owner[page] = g
                 live[g].add(page)
+                slot_pages.setdefault((g, _req), set()).add(page)
                 stats[g]["allocs"] += 1
             elif etype == 2:
                 assert page in live[g], (
                     f"group {g}: page {page} freed but was never allocated "
                     "(or already freed)")
+                held = slot_pages.get((g, _req), set())
+                assert page in held, (
+                    f"group {g}: slot {_req} freed page {page}, which it "
+                    "does not hold")
+                held.discard(page)
                 live[g].discard(page)
+                del owner[page]
                 stats[g]["frees"] += 1
             else:
                 raise ValueError(f"event {i}: unknown event type {etype}")

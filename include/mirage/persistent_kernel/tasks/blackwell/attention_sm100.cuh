@@ -81,7 +81,10 @@ __device__ __forceinline__ void multitoken_paged_attention_sm100_task_impl(
     // this task's KV head. nullptr = no sinks.
     void const *sink_ptr = nullptr,
     // Absolute page of each segment's first entry. nullptr = page 0.
-    int const *paged_kv_first_page_buffer_ptr = nullptr) {
+    int const *paged_kv_first_page_buffer_ptr = nullptr,
+    // Live pages per slot (fixed-slot page table): the segment ends at
+    // indptr[i] + num_pages[i]. nullptr = dense CSR, ends at indptr[i + 1].
+    int const *paged_kv_num_pages_buffer_ptr = nullptr) {
   constexpr int CONSUMER_WARPGROUP_SYNC_BARRIER_ID = 6;
   constexpr int ROTARY_SYNC_BARRIER_ID = 7;
   cutlass::arch::NamedBarrier wg_barrier(
@@ -122,7 +125,10 @@ __device__ __forceinline__ void multitoken_paged_attention_sm100_task_impl(
     // allocated before the request is processed, while the real data is copied
     // into the corresponding pages after that
     int const first_page_pos = paged_kv_indptr_buffer_ptr[request_id];
-    int const last_page_pos = paged_kv_indptr_buffer_ptr[request_id + 1];
+    int const last_page_pos =
+        paged_kv_num_pages_buffer_ptr != nullptr
+            ? first_page_pos + paged_kv_num_pages_buffer_ptr[request_id]
+            : paged_kv_indptr_buffer_ptr[request_id + 1];
     int const first_page =
         (WINDOW_SIZE > 0 && paged_kv_first_page_buffer_ptr != nullptr)
             ? paged_kv_first_page_buffer_ptr[request_id]

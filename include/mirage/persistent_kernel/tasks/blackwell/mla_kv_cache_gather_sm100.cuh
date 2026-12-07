@@ -47,7 +47,10 @@ __device__ __forceinline__ void mla_kv_cache_gather_sm100_task_impl(
     int const *paged_kv_indptr_buffer_ptr,
     int const *paged_kv_indices_buffer_ptr,
     int const *paged_kv_last_page_len_buffer_ptr,
-    int request_id) {
+    int request_id,
+    // Live pages per slot (fixed-slot page table): the segment ends at
+    // indptr[i] + num_pages[i]. nullptr = dense CSR, ends at indptr[i + 1].
+    int const *paged_kv_num_pages_buffer_ptr = nullptr) {
   using T = __nv_bfloat16;
   int const tid = threadIdx.x;
   int const NUM_THREADS = 128;
@@ -59,7 +62,10 @@ __device__ __forceinline__ void mla_kv_cache_gather_sm100_task_impl(
   int const num_new_tokens = last_token_pos - first_token_pos;
 
   int const first_page_pos = paged_kv_indptr_buffer_ptr[request_id];
-  int const last_page_pos = paged_kv_indptr_buffer_ptr[request_id + 1];
+  int const last_page_pos =
+      paged_kv_num_pages_buffer_ptr != nullptr
+          ? first_page_pos + paged_kv_num_pages_buffer_ptr[request_id]
+          : paged_kv_indptr_buffer_ptr[request_id + 1];
   int const num_pages = last_page_pos - first_page_pos;
   int const last_page_len = paged_kv_last_page_len_buffer_ptr[request_id];
   int const seq_len = (num_pages - 1) * PAGE_SIZE + last_page_len;

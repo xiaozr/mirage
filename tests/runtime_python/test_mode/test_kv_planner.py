@@ -17,6 +17,7 @@ from mirage.mpk.kvcache import (
     KVStream,
     KVUnificationError,
     pages_per_request,
+    slot_capacity,
     resolve_max_tokens_per_request,
     plan_kv_groups,
     build_kv_cache,
@@ -636,24 +637,34 @@ def test_build_meta_tensors():
     assert set(meta.keys()) == {
         f"paged_kv_{field}_buffer_{g}"
         for g in range(2)
-        for field in ("indptr", "indices", "last_page_len", "first_page")
-    } | {f"paged_kv_indices_snapshot_{g}" for g in range(2)}
-    # The snapshot mirrors the index buffer -- online_pinned mode sizes
-    # neither itself.
-    for g in range(2):
-        assert (meta[f"paged_kv_indices_snapshot_{g}"].shape
-                == meta[f"paged_kv_indices_buffer_{g}"].shape)
+        for field in ("indptr", "indices", "last_page_len", "num_pages",
+                      "first_page")
+    }
     for g in range(2):
         assert meta[f"paged_kv_indptr_buffer_{g}"].shape == (5,)
         assert meta[f"paged_kv_last_page_len_buffer_{g}"].shape == (4,)
+        assert meta[f"paged_kv_num_pages_buffer_{g}"].shape == (4,)
         assert meta[f"paged_kv_first_page_buffer_{g}"].shape == (4,)
         assert meta[f"paged_kv_indptr_buffer_{g}"].dtype == torch.int32
-        # span = max(pages, requests * ceil(seq/block)) = max(32, 4*1) = 32
-        assert meta[f"paged_kv_indices_buffer_{g}"].shape == (32,)
-    # Span covers the whole sequence, an upper bound on the live pages.
+        # A fixed region per slot: ceil(64/64) = 1 page, padded to 4 entries.
+        assert meta[f"paged_kv_indices_buffer_{g}"].shape == (4 * 4,)
+    # Each slot's region covers the whole sequence, independent of the pool.
     meta = plan.build_meta_tensors(max_num_pages=8, max_num_batched_requests=2,
                                    max_seq_length=512, device="cpu")
     assert meta["paged_kv_indices_buffer_0"].shape[0] == 2 * (512 // 64)
+    # Spec decode can run max_tokens_per_request - 2 tokens past the end.
+    meta = plan.build_meta_tensors(max_num_pages=8, max_num_batched_requests=2,
+                                   max_seq_length=512,
+                                   max_tokens_per_request=4, device="cpu")
+    assert meta["paged_kv_indices_buffer_0"].shape[0] == 2 * 12
+
+
+def test_slot_capacity():
+    assert slot_capacity(64, 512) == 8
+    assert slot_capacity(64, 513) == 12      # 9 pages -> 12 (16 B aligned)
+    assert slot_capacity(64, 512, 2) == 8    # step <= S-2, +2 tokens = S
+    assert slot_capacity(64, 512, 3) == 12   # one token past S
+    assert slot_capacity(512, 100) == 4
 
 class _FakePK:
     """Duck-typed PersistentKernel stand-in: KVEventLog only needs
@@ -711,10 +722,25 @@ def test_kv_event_log_replay_catches_leak_and_double_alloc():
     assert result == {"iterations": 0, "compactions": 0, "per_group": [
         {"allocs": 1, "frees": 1}, {"allocs": 1, "frees": 1}]}
 
-    # A MOVE carries no group id (-1) and must not be range-checked as one.
-    moved = _make_log([(1, 0, 0, 0), (4, -1, 1, 0), (2, 0, 0, 0)])
+    # A MOVE carries no group id (-1) and must not be range-checked as one;
+    # it hands slot 1's pages to slot 0.
+    moved = _make_log([(1, 0, 1, 0), (4, -1, 1, 0), (2, 0, 0, 0)])
     result = KVEventLog.replay(moved, num_groups=1)
     assert result["compactions"] == 1
+
+    with _raises(AssertionError):  # freed by a slot that does not hold it
+        KVEventLog.replay(
+            _make_log([(1, 0, 0, 0), (2, 0, 1, 0)]), num_groups=1)
+
+    with _raises(AssertionError):  # moved into a slot that still holds pages
+        KVEventLog.replay(
+            _make_log([(1, 0, 0, 0), (1, 0, 1, 1), (4, -1, 1, 0),
+                       (2, 0, 0, 0), (2, 0, 0, 1)]), num_groups=1)
+
+    with _raises(AssertionError):  # the old slot no longer holds them
+        KVEventLog.replay(
+            _make_log([(1, 0, 1, 0), (4, -1, 1, 0), (2, 0, 1, 0)]),
+            num_groups=1)
 
 
 # ── the declaration surface models actually use ───────────────────────────
