@@ -300,9 +300,8 @@ __device__ __forceinline__ void
       // PAGE_SIZE];
       int page_offset =
           (dst_row + cp_finished_seq_len + kv_cache_offset) % PAGE_SIZE;
-      int src_row = page_idx_0 * PAGE_STRIDE + page_offset;
-      load_smem(k_buffer_smem(dst_row, col), paged_k_cache_dmem(src_row, col));
-      load_smem(v_buffer_smem(dst_row, col), paged_v_cache_dmem(src_row, col));
+            load_smem(k_buffer_smem(dst_row, col), paged_k_cache_dmem.paged(page_idx_0, PAGE_STRIDE, page_offset, col));
+      load_smem(v_buffer_smem(dst_row, col), paged_v_cache_dmem.paged(page_idx_0, PAGE_STRIDE, page_offset, col));
     } else {
       // load from QKV
       int src_row = dst_row + cp_finished_seq_len - (seq_len - num_tokens);
@@ -356,9 +355,8 @@ __device__ __forceinline__ void
           //    page_indices[(dst_row + cp_finished_seq_len) / PAGE_SIZE];
           int page_offset =
               (dst_row + cp_finished_seq_len + kv_cache_offset) % PAGE_SIZE;
-          int src_row = page_idx * PAGE_STRIDE + page_offset;
-          load_smem(k_smem(dst_row, col), paged_k_cache_dmem(src_row, col));
-          load_smem(v_smem(dst_row, col), paged_v_cache_dmem(src_row, col));
+                    load_smem(k_smem(dst_row, col), paged_k_cache_dmem.paged(page_idx, PAGE_STRIDE, page_offset, col));
+          load_smem(v_smem(dst_row, col), paged_v_cache_dmem.paged(page_idx, PAGE_STRIDE, page_offset, col));
         } else {
           // load from QKV
           int src_row = dst_row + cp_finished_seq_len - (seq_len - num_tokens);
@@ -496,9 +494,8 @@ __device__ __forceinline__ void
             (token_idx + first_kv_token_to_process + kv_cache_offset) %
             PAGE_SIZE;
         int src_row = (token_idx + first_kv_token_to_process) % KV_TILE_SIZE;
-        int dst_row = page_idx * PAGE_STRIDE + page_offset;
-        paged_k_cache_dmem.at(dst_row, col) = k_smem.at(src_row, col);
-        paged_v_cache_dmem.at(dst_row, col) = v_smem.at(src_row, col);
+        paged_k_cache_dmem.paged_at(page_idx, PAGE_STRIDE, page_offset, col) = k_smem.at(src_row, col);
+        paged_v_cache_dmem.paged_at(page_idx, PAGE_STRIDE, page_offset, col) = v_smem.at(src_row, col);
       }
     }
 

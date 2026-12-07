@@ -605,7 +605,7 @@ int TaskRegister::register_paged_attention_task(
   // params[10]: window_size   (must be 0 — sm100-only)
   // params[11]: has_sink      (must be 0 — sm100-only)
   // params[12]: group_id      (which KV group's page table this layer reads)
-  // params[13]: page_stride   (token slots between pages)
+  // params[13]: page_stride   (elements between pages)
   //
   // Checked with a throw, not an assert: the Release build is -DNDEBUG.
   if (params.size() != 14) {
@@ -1353,7 +1353,7 @@ int TaskRegister::register_paged_attention_hopper_task(
   // params[10]: window_size   (sm100-only, must be 0 here)
   // params[11]: has_sink      (sm100-only, must be 0 here)
   // params[12]: group_id      (which KV group's page table this layer reads)
-  // params[13]: page_stride   (token slots between pages)
+  // params[13]: page_stride   (elements between pages)
   //
   // Positions match the sm100 variant: Python emits one packing for every
   // target_cc, so a field keeps its index even where it is unsupported.
@@ -2352,7 +2352,7 @@ int TaskRegister::register_paged_attention_sm100_task(
   // params[10]: window_size   (0 = full causal)
   // params[11]: has_sink      (1 = an 8th input holds the per-head sinks)
   // params[12]: group_id      (which KV group's page table this layer reads)
-  // params[13]: page_stride   (token slots between pages)
+  // params[13]: page_stride   (elements between pages)
   // params[14]: max_tokens_per_request (rows the per-CTA buffers hold)
   if (params.size() != 15) {
     throw std::runtime_error("paged_attention_sm100 expects 15 params, got " +
@@ -3967,7 +3967,7 @@ int TaskRegister::register_paged_attention_split_kv_sm100_task(
   // params[5]: page_size
   // params[6]: num_kv_chunks
   // params[7]: group_id
-  // params[8]: page_stride (token slots between pages)
+  // params[8]: page_stride (elements between pages)
   assert(params.size() == 9);
   int group_id = params[7];
   int page_stride = params[8];
@@ -4527,7 +4527,7 @@ int TaskRegister::register_paged_attention_split_kv_hopper_task(
   // params[5]: page_size
   // params[6]: num_kv_chunks
   // params[7]: group_id
-  // params[8]: page_stride (token slots between pages)
+  // params[8]: page_stride (elements between pages)
   assert(params.size() == 9);
   std::vector<tb::TBInputOp *> input_ops;
   std::vector<tb::TBInputOp *> output_ops;

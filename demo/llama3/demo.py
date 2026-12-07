@@ -275,7 +275,7 @@ def create_persistent_kernel(args, world_size, rank, input_data, config,
         profiler_tensor = None
     
     # Setup speculative decoding configuration
-    spec_decode_config = mi.speculative.spec_decode_class(
+    spec_decode_config = mi.spec_decode_class(
         args.spec_decode,
         ngram_size=args.ngram_size,
         spec_length=args.spec_length,
@@ -535,7 +535,13 @@ def add_transformer_layer(mpk, layer_idx, layer, x, inputs, tensors, config, wor
     
     # 2. Attention computation (Llama3 doesn't use q_norm/k_norm)
     kv = model.model.kv_plan.attach(mpk, layer_idx)
-    k_cache, v_cache = kv["k_cache"], kv["v_cache"]    
+    k_cache, v_cache = kv["k_cache"], kv["v_cache"]
+    # Llama3 has no q/k norm; the attention task still needs a (head_dim,) slot.
+    dummy_qk_norm = torch.zeros(
+        (config['head_dim'],), dtype=torch.bfloat16, device="cuda")
+    model._dummy_qk_norms = getattr(model, "_dummy_qk_norms", []) + [dummy_qk_norm]
+    dummy_qk_norm = mpk.attach_input(
+        torch_tensor=dummy_qk_norm, name=f"layer_{layer_idx}_dummy_qk_norm")
     attn_out_block_dim = get_block_dim()
     if spec_decode_config:
         mpk.single_batch_extend_attention_layer(
@@ -556,13 +562,14 @@ def add_transformer_layer(mpk, layer_idx, layer, x, inputs, tensors, config, wor
             input=tensors['attn_in'],
             k_cache=k_cache,
             v_cache=v_cache,
-            q_norm=None,
-            k_norm=None,
+            q_norm=dummy_qk_norm,
+            k_norm=dummy_qk_norm,
             cos_pos_embed=inputs['cos_pos_embed'],
             sin_pos_embed=inputs['sin_pos_embed'],
             output=tensors['attn_out'],
             grid_dim=(args.max_num_batched_requests, config['num_local_kv_heads'], 1),
             block_dim=(attn_out_block_dim, 1, 1),
+            enable_qk_norm=False,
         )
  
     # 3. Attention output projection with residual

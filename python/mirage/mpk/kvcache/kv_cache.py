@@ -1,10 +1,11 @@
 """KVCache: the object ``build_kv_cache()`` returns.
 
-Pool shape: ``[num_slots, max_num_pages, target_page_bytes]``.
-- page: one row of physical memory.
-- block_size: raw tokens one page holds for a given stream.
-- group: one page table -- a chunk of one stream's layers sharing one page.
-- slot: index of one physical tensor; layer i of every group shares slot i.
+Block-major pool shape: ``[max_num_pages, block_bytes]``.
+- block: one page id's contiguous bytes; the group that owns it keeps one
+  member page per (stream, layer) inside it, at a fixed offset.
+- block_size: raw tokens one page holds for a given group.
+- group: one page table -- members that agree on tokens per page and window.
+- member: one (stream, layer) of a group, with its own entries and offset.
 
 Owns the pool once materialized; ``attach(mpk, layer)`` is the only way to a
 cache tensor. See ``kv_planner.py`` for how a KVCache gets built.
@@ -98,22 +99,43 @@ class KVCache:
     """Planner output. Owns the pool once materialized; ``attach(mpk,
     layer)`` is the only way to a cache tensor."""
 
+    @dataclass(frozen=True)
+    class Member:
+        """One (stream, layer) page inside every block its group owns."""
+        stream_name: str
+        layer_id: int
+        entries_per_page: int
+        page_bytes: int
+        offset: int              # bytes from the start of the block
+
     @dataclass
     class Group:
-        """One page table: a chunk of one stream's layers, padded with None
-        up to the plan's slot count."""
+        """One page table: members that agree on tokens per page and window,
+        packed into one block."""
         group_id: int
-        stream_name: str
-        layer_ids: Tuple[Optional[int], ...]
+        members: Tuple["KVCache.Member", ...]
         block_size: int          # raw tokens per page
-        entries_per_page: int    # = block_size / compress_ratio
-        padding_bytes_per_page: int
         window_size: int = 0     # 0 = full attention
         tile: int = 64           # kernel KV tile block_size is a multiple of
         tile_declared: bool = False   # False = took the device default
 
-    target_page_bytes: int
-    num_slots: int
+        @property
+        def stream_name(self) -> str:
+            names = []
+            for m in self.members:
+                if m.stream_name not in names:
+                    names.append(m.stream_name)
+            return "+".join(names)
+
+        @property
+        def layer_ids(self) -> Tuple[int, ...]:
+            return tuple(m.layer_id for m in self.members)
+
+        @property
+        def used_bytes(self) -> int:
+            return sum(m.page_bytes for m in self.members)
+
+    block_bytes: int
     groups: Tuple["KVCache.Group", ...]
     max_num_pages: Optional[int] = None    # set by _resolve_pool_size
     # Unpaged streams: no group/page table, storage owned here anyway.
@@ -141,8 +163,8 @@ class KVCache:
 
     @property
     def page_id_bytes(self) -> int:
-        """Bytes one page id costs: that page at every slot."""
-        return self.num_slots * self.target_page_bytes
+        """Bytes one page id costs: one whole block."""
+        return self.block_bytes
 
     @property
     def flat_bytes(self) -> int:
@@ -244,15 +266,13 @@ class KVCache:
             return "\n".join(
                 ["KV cache: no paged stream, so ZERO KV groups"] + flat_lines)
         lines = [
-            f"KV page: {format_bytes(self.target_page_bytes)} x "
-            f"{self.num_slots} slot(s) = {format_bytes(self.page_id_bytes)} "
-            f"per page id"
+            f"KV block: {format_bytes(self.block_bytes)} per page id "
+            f"(block-major, {len(self.groups)} group(s))"
         ]
         warnings = []
         for g in self.groups:
             src = "declared" if g.tile_declared else "device default"
-            pad = (f", {g.padding_bytes_per_page} B padding"
-                   if g.padding_bytes_per_page else "")
+            fill = 100 * g.used_bytes / self.block_bytes
             note = ""
             if g.window_size:
                 first = self.first_recycled_step(g)
@@ -262,32 +282,31 @@ class KVCache:
                         f"group {g.group_id} ('{g.stream_name}') declares a "
                         f"{g.window_size}-token window, but a {g.block_size}-"
                         f"token block only frees its first page at step "
-                        f"{first}, past this {max_seq_length}-token run. The "
-                        f"window is inert at this length -- not a leak, and "
-                        f"not a reason to lower the block size, which would "
-                        f"raise the page count.")
+                        f"{first}, past this {max_seq_length}-token run.")
                 else:
                     note = f", recycles from step {first}"
+            ents = sorted({m.entries_per_page for m in g.members})
             lines.append(
                 f"  group {g.group_id} '{g.stream_name}': block {g.block_size} "
-                f"tokens ({g.entries_per_page} entries, tile {g.tile} "
-                f"{src}){pad}{note}")
+                f"tokens, {len(g.members)} member page(s), entries {ents}, "
+                f"fill {fill:.1f}% (tile {g.tile} {src}){note}")
         lines += flat_lines
         for w in warnings:
             lines.append(f"WARNING: {w}")
         return "\n".join(lines)
 
     def _layer_info(self, layer_id: int) -> Tuple[int, int]:
-        """(group_id, slot_id) for a layer sitting in exactly ONE group. A
-        layer in several has no single answer -- that caller wants
-        ``attach()``, which returns every cache the layer carries."""
-        hits = [(g.group_id, g.layer_ids.index(layer_id))
-                for g in self.groups if layer_id in g.layer_ids]
+        """(group_id, member index) for a layer sitting in exactly ONE group
+        member. A layer with several caches has no single answer -- that
+        caller wants ``attach()``, which returns every cache the layer
+        carries."""
+        hits = [(g.group_id, i) for g in self.groups
+                for i, m in enumerate(g.members) if m.layer_id == layer_id]
         if len(hits) > 1:
-            names = ", ".join(repr(self.groups[gid].stream_name)
-                              for gid, _ in hits)
+            names = ", ".join(repr(self.groups[gid].members[i].stream_name)
+                              for gid, i in hits)
             raise KeyError(
-                f"layer {layer_id} is in {len(hits)} groups ({names}), so it "
+                f"layer {layer_id} carries {len(hits)} caches ({names}), so it "
                 f"has no single group id; use attach()")
         if hits:
             return hits[0]
@@ -299,12 +318,13 @@ class KVCache:
         raise KeyError(f"layer {layer_id} not covered by any group")
 
     def _group_of(self, stream: "KVStream", layer_id: int) -> Tuple[int, int]:
-        """(group_id, slot_id) holding this DECLARED stream's layer. The stream
-        may have been folded into a merged one, match on the merged name."""
+        """(group_id, member index) holding this DECLARED stream's layer. The
+        stream may have been folded into a merged one; match on that name."""
         merged = (self._merged_name or {}).get(stream.name, stream.name)
         for g in self.groups:
-            if g.stream_name == merged and layer_id in g.layer_ids:
-                return g.group_id, g.layer_ids.index(layer_id)
+            for i, m in enumerate(g.members):
+                if m.stream_name == merged and m.layer_id == layer_id:
+                    return g.group_id, i
         raise KeyError(
             f"stream '{stream.name}' (planned as '{merged}') has no group "
             f"holding layer {layer_id}")
@@ -348,13 +368,36 @@ class KVCache:
         return self
 
     def views(self, group_id: int):
-        """{component: (slots, pages, page size, *entry shape)} for one group.
+        """[member index][component] -> (pages, entries, *entry shape).
 
         For code indexing the cache directly instead of through the
         megakernel. A paged-attention task should use attach() instead."""
         if self._views is None:
             raise RuntimeError("materialize() has not run on this plan")
         return self._views[group_id]
+
+    def stacked_views(self, group_id: int):
+        """{component: (members, pages, entries, *entry shape)} for a group
+        whose members are one stream at equal, back-to-back pages -- the
+        eager PyTorch reference paths index ``cache[layer, page, pos]``.
+        A zero-copy strided view over the pool."""
+        if self._views is None:
+            raise RuntimeError("materialize() has not run on this plan")
+        g = self.groups[group_id]
+        ms = g.members
+        page = ms[0].page_bytes
+        assert all(m.stream_name == ms[0].stream_name
+                   and m.page_bytes == page
+                   and m.offset == i * page for i, m in enumerate(ms)), (
+            f"group {group_id} members are not uniform back-to-back pages")
+        out = {}
+        for cname, view in self._views[group_id][0].items():
+            itemsize = view.element_size()
+            assert page % itemsize == 0
+            out[cname] = view.as_strided(
+                (len(ms),) + tuple(view.shape),
+                (page // itemsize,) + tuple(view.stride()))
+        return out
 
     def attach(self, mpk, layer_id: int, prefix: str = "layer"):
         """Everything layer `i`'s tasks need, for every cache it carries:
@@ -381,7 +424,7 @@ class KVCache:
                     view = self._flat_views[(stream.name, layer_id)][name]
                     entry_dims = view.shape[1:]
                 else:
-                    view = self._views[group_id][name][slot_id]
+                    view = self._views[group_id][slot_id][name]
                     entry_dims = view.shape[2:]
                 # Guards the planner: a mismatch means the pool was laid out
                 # differently than the stream declared.
@@ -442,54 +485,46 @@ class KVCache:
                        device: str = "cuda"):
         """The entire KV cache as ONE allocation, plus typed views.
 
-        Shape: ``[num_slots, max_num_pages, target_page_bytes]``; a stream
-        may carve its page into several components (K and V), component-major.
-
-        entry_layouts: ``{stream_name: [(component_name, entry_shape, dtype),
-            ...]}``. Returns ``(pool, views)``; ``views[group_id][component]``
-            is shaped ``[num_slots, max_num_pages, entries_per_page,
-            *entry_shape]``.
+        Shape: ``[max_num_pages, block_bytes]``. Inside a block, each member
+        page sits at its offset and is carved into its components (K, V, ...)
+        component-major. ``views[group_id][member][component]`` is shaped
+        ``[max_num_pages, entries_per_page, *entry_shape]`` with page stride
+        ``block_bytes``.
         """
         max_num_pages = self._pool_pages(max_num_pages)
-        pool = torch.zeros(self.num_slots, max_num_pages,
-                           self.target_page_bytes, dtype=torch.uint8,
+        pool = torch.zeros(max_num_pages, self.block_bytes, dtype=torch.uint8,
                            device=device)
         self._pool_span = (pool.data_ptr(),
                            pool.data_ptr() + pool.numel() * pool.element_size())
         views = {}
         for g in self.groups:
-            if g.stream_name is None:    # placeholder group, holds nothing
-                views[g.group_id] = {}
-                continue
-            if g.stream_name not in entry_layouts:
-                raise KeyError(
-                    f"no entry layout given for stream '{g.stream_name}'")
-            byte_off = 0
-            comps = {}
-            for cname, entry_shape, dtype in entry_layouts[g.stream_name]:
-                entry_elems = 1
-                for d in entry_shape:
-                    entry_elems *= d
-                itemsize = torch.empty(0, dtype=dtype).element_size()
-                assert self.target_page_bytes % itemsize == 0, (
-                    f"page of {self.target_page_bytes} B does not divide "
-                    f"into {itemsize} B elements ('{g.stream_name}.{cname}')")
-                assert byte_off % itemsize == 0, (
-                    f"component '{g.stream_name}.{cname}' starts at byte "
-                    f"{byte_off}, not a multiple of its {itemsize} B element")
-                span = g.entries_per_page * entry_elems
-                byte_end = byte_off + span * itemsize
-                assert byte_end <= self.target_page_bytes, (
-                    f"stream '{g.stream_name}' components exceed the "
-                    f"{self.target_page_bytes} B page at '{cname}' "
-                    f"({byte_end} B)")
-                elem_off = byte_off // itemsize
-                comps[cname] = pool.view(dtype)[
-                    ..., elem_off:elem_off + span].view(
-                    self.num_slots, max_num_pages, g.entries_per_page,
-                    *entry_shape)
-                byte_off = byte_end
-            views[g.group_id] = comps
+            per_member = []
+            for m in g.members:
+                if m.stream_name not in entry_layouts:
+                    raise KeyError(
+                        f"no entry layout given for stream '{m.stream_name}'")
+                byte_off = m.offset
+                comps = {}
+                for cname, entry_shape, dtype in entry_layouts[m.stream_name]:
+                    entry_elems = reduce(lambda a, b: a * b, entry_shape, 1)
+                    itemsize = _itemsize(dtype)
+                    assert self.block_bytes % itemsize == 0
+                    assert byte_off % itemsize == 0, (
+                        f"component '{m.stream_name}.{cname}' starts at byte "
+                        f"{byte_off}, not a multiple of its {itemsize} B "
+                        f"element")
+                    span = m.entries_per_page * entry_elems
+                    byte_end = byte_off + span * itemsize
+                    assert byte_end <= m.offset + m.page_bytes, (
+                        f"stream '{m.stream_name}' components exceed its "
+                        f"{m.page_bytes} B member page at '{cname}'")
+                    elem_off = byte_off // itemsize
+                    comps[cname] = pool.view(dtype)[
+                        :, elem_off:elem_off + span].view(
+                        max_num_pages, m.entries_per_page, *entry_shape)
+                    byte_off = byte_end
+                per_member.append(comps)
+            views[g.group_id] = per_member
         return pool, views
 
     def _assert_in_pool(self, tensor, name: str = "tensor"):
@@ -512,8 +547,8 @@ class KVCache:
         return tensor
 
     def elems_per_page(self, dtype) -> int:
-        """Page width in elements of ``dtype`` -- the full page, not the
-        view's packed entry span or the kernel's PAGE_STRIDE."""
-        itemsize = torch.empty(0, dtype=dtype).element_size()
-        assert self.target_page_bytes % itemsize == 0
-        return self.target_page_bytes // itemsize
+        """Block width in elements of ``dtype`` -- the page stride every view
+        carries."""
+        itemsize = _itemsize(dtype)
+        assert self.block_bytes % itemsize == 0
+        return self.block_bytes // itemsize

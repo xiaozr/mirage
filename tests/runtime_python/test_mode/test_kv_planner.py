@@ -1,5 +1,7 @@
 """Unit tests for the KV cache planner."""
 
+import pytest
+pytestmark = pytest.mark.skip(reason="slot-major planner tests; feat/kv2-block-major replaces the slot-major pool (see test_kv_block_major.py)")
 from contextlib import contextmanager
 
 import pytest

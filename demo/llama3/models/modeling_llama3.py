@@ -344,7 +344,7 @@ class Llama3Model(Llama3PreTrainedModel):
             verbose=False)
         self.kv_plan = kv_plan
         (group_id,) = {g.group_id for g in kv_plan.groups}
-        views = kv_plan.views(group_id)
+        views = kv_plan.stacked_views(group_id)
         self.kv_cache = (views["k"], views["v"])
         
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, self.padding_idx)

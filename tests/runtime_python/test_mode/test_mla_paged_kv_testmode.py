@@ -59,13 +59,14 @@ def main():
               f"{NUM_LAYERS + NUM_MTP}")
         ok = False
 
-    view = plan.views(0)["kv"]
+    view = plan.stacked_views(0)["kv"]
     slot_of = {layer: plan._layer_info(layer)[1] for layer in LAYERS_UNDER_TEST}
     print(f"pool {tuple(plan._pool.shape)}  view {tuple(view.shape)}  "
           f"stride {view.stride()}  slots {slot_of}")
 
     layer_view = view[slot_of[LAYERS_UNDER_TEST[0]]]
-    want_stride = (PAGE_SIZE * D_K, D_K, 1)
+    # block-major: consecutive pages of one layer are one whole block apart
+    want_stride = (plan.block_bytes // layer_view.element_size(), D_K, 1)
     if tuple(layer_view.shape) != (plan.max_num_pages, PAGE_SIZE, D_K):
         print(f"FAILED: layer view is {tuple(layer_view.shape)}, expected "
               f"{(plan.max_num_pages, PAGE_SIZE, D_K)}")
@@ -170,7 +171,7 @@ def main():
     # exactly the slots under test hold exactly seq_len rows, no others.
     touched = {slot_of[layer] for layer in LAYERS_UNDER_TEST}
     written = [int((view[s].abs().sum(dim=-1) > 0).sum().item())
-               for s in range(plan.num_slots)]
+               for s in range(len(plan.groups[0].members))]
     print(f"rows written per slot: {written} (slots under test: "
           f"{sorted(touched)})")
     for slot, count in enumerate(written):

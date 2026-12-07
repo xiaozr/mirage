@@ -42,6 +42,20 @@ struct dmem_row {
     // assert(logical_idx < (ROW*COL));
     return base_ptr[logical_idx];
   }
+  // Paged access: `page_stride` is in ELEMENTS (bytes / sizeof(T)), so a
+  // page may start anywhere on an element boundary (block-major KV pools).
+  __device__ __forceinline__ T *paged(size_t page,
+                                      size_t page_stride,
+                                      size_t row,
+                                      size_t col) {
+    return &base_ptr[page * page_stride + row * STRIDE + col];
+  }
+  __device__ __forceinline__ T &paged_at(size_t page,
+                                         size_t page_stride,
+                                         size_t row,
+                                         size_t col) {
+    return base_ptr[page * page_stride + row * STRIDE + col];
+  }
   __device__ __forceinline__ T &at(size_t logical_idx_row,
                                    size_t logical_idx_col) {
 
@@ -71,6 +85,12 @@ struct dmem_row_const {
   __device__ __forceinline__ T const &at(size_t logical_idx) const {
     // assert(logical_idx < (ROW*COL));
     return base_ptr[logical_idx];
+  }
+  __device__ __forceinline__ T const *paged(size_t page,
+                                            size_t page_stride,
+                                            size_t row,
+                                            size_t col) const {
+    return &base_ptr[page * page_stride + row * STRIDE + col];
   }
   __device__ __forceinline__ T const &at(size_t logical_idx_row,
                                          size_t logical_idx_col) const {

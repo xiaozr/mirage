@@ -87,7 +87,7 @@ __device__ __forceinline__ void mla_kv_cache_gather_split_sm100_task_impl(
     int const seq_pos = kv_start_pos + tok;
     int const page_idx = page_indices[seq_pos / PAGE_SIZE];
     int const pos_in_page = seq_pos % PAGE_SIZE;
-    T *dst = paged_cache + (page_idx * PAGE_STRIDE + pos_in_page) * D_K;
+    T *dst = paged_cache + (size_t)page_idx * PAGE_STRIDE + (size_t)pos_in_page * D_K;
     T const *src_lat = c_latent_new + tok * D_V;
     T const *src_pe = k_pe_new + tok * K_PE_ROW_STRIDE;
     for (int d = tid * 8; d < D_V; d += NUM_THREADS * 8) {
@@ -109,7 +109,7 @@ __device__ __forceinline__ void mla_kv_cache_gather_split_sm100_task_impl(
   for (int seq_pos = 0; seq_pos < seq_len; seq_pos++) {
     int const page_idx = page_indices[seq_pos / PAGE_SIZE];
     int const pos_in_page = seq_pos % PAGE_SIZE;
-    T const *src = paged_cache + (page_idx * PAGE_STRIDE + pos_in_page) * D_K;
+    T const *src = paged_cache + (size_t)page_idx * PAGE_STRIDE + (size_t)pos_in_page * D_K;
     T *ckv_dst = ckv_sep + seq_pos * D_V;
     T *kpe_dst = kpe_sep + seq_pos * ROPE_DIM;
 

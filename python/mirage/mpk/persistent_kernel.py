@@ -388,24 +388,24 @@ def get_compile_command(
 
 
 def _page_stride(*caches):
-    """Row stride (token slots per page) of a paged cache, in the same units
-    as task_register.cc's independently-derived KV_CACHE_STRIDE. Only agrees
-    with it for rank-4 caches (num_pages, page_size, kv_heads, head_dim)."""
-    rows = []
+    """Page stride of a paged cache in ELEMENTS (the kernels' PAGE_STRIDE):
+    the distance between one page and the next of the same layer. In a
+    block-major pool that is the whole block, which need not be a whole
+    number of rows. Every cache in one task must agree."""
+    strides = []
     for c in caches:
         if c is None:
             continue
         row_elems = 1
         for d in range(2, c.num_dims):
             row_elems *= c.dim(d)
-        stride = c.stride[0]
-        assert stride % row_elems == 0, (
-            f"paged cache page stride {stride} is not a multiple of its "
-            f"{row_elems}-element row")
-        rows.append(stride // row_elems)
-    assert len(set(rows)) == 1, (
-        f"paged caches in one task disagree on page stride: {rows}")
-    return rows[0]
+        assert c.stride[1] == row_elems, (
+            f"paged cache rows are not contiguous inside a page: stride "
+            f"{c.stride} for {row_elems}-element rows")
+        strides.append(c.stride[0])
+    assert len(set(strides)) == 1, (
+        f"paged caches in one task disagree on page stride: {strides}")
+    return strides[0]
 
 
 class PersistentKernel:
@@ -1246,7 +1246,7 @@ class PersistentKernel:
         block_size = k_cache.dim(1)
         if self.max_seq_length > block_size:
             stride = _page_stride(k_cache, v_cache)
-            assert stride == block_size
+            assert stride == block_size * k_cache.dim(2) * k_cache.dim(3)
         head_dim = k_cache.dim(3)
         num_kv_heads = k_cache.dim(2)
         num_q_heads = output.dim(1) // head_dim # 32
@@ -1418,7 +1418,7 @@ class PersistentKernel:
         # params[10]: window_size    (0 = full causal)
         # params[11]: has_sink       (1 = an 8th input holds the sinks)
         # params[12]: group_id       (which KV group's page table this reads)
-        # params[13]: page_stride (token slots between pages, always present)
+        # params[13]: page_stride (elements between pages, always present)
         # A field keeps its index, so the tail is emitted up to the last
         # non-default one and then rounded up to a size the C++ side accepts.
         import struct

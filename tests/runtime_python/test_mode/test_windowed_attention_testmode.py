@@ -121,7 +121,7 @@ def main():
             window_size=window_size,
             group_id=kv["group_id"],
         )
-        cases.append((window_size, qkv, plan.views(group_id)["k"][slot], out))
+        cases.append((window_size, qkv, plan.views(group_id)[slot]["k"], out))
 
     print("Compiling test kernel...")
     pk.compile(output_dir=os.path.dirname(os.path.abspath(__file__)))

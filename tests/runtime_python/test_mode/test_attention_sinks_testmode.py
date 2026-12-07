@@ -73,9 +73,9 @@ def main():
         max_num_batched_requests=1,
         max_num_batched_tokens=NUM_TOKENS,
         verbose=False)
-    assert len(plan.groups) == 1 and plan.num_slots == 3, (
+    assert len(plan.groups) == 1 and len(plan.groups[0].members) == 3, (
         f"expected one group of three slots, got {len(plan.groups)} group(s) "
-        f"and {plan.num_slots} slot(s)")
+        f"and {len(plan.groups[0].members)} slot(s)")
 
     num_workers, num_schedulers = mirage.get_configurations_from_gpu(0)
     params = PersistentKernel.get_default_init_parameters()
@@ -146,7 +146,7 @@ def main():
 
     ok = True
     nosink_out = None
-    k_view = plan.views(0)["k"]
+    k_view = plan.stacked_views(0)["k"]
     k_new = qkv[:, NUM_Q_HEADS * HEAD_DIM : (NUM_Q_HEADS + 1) * HEAD_DIM]
     for tag, sinks, out, slot in cases:
         flat = None if sinks is None else sinks.reshape(-1)
@@ -182,7 +182,7 @@ def main():
 
     # Nothing outside the three slots may hold data, and each slot holds only
     # its own layer's rows.
-    for slot in range(plan.num_slots):
+    for slot in range(len(plan.groups[0].members)):
         rows = int((k_view[slot].abs().sum(dim=-1) > 0).sum().item())
         if rows != NUM_TOKENS:
             print(f"FAILED: slot {slot} holds {rows} K rows, expected "

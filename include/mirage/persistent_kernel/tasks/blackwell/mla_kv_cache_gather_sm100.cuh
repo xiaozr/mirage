@@ -87,7 +87,7 @@ __device__ __forceinline__ void mla_kv_cache_gather_sm100_task_impl(
     int const seq_pos = kv_start_pos + tok;
     int const page_idx = page_indices[seq_pos / PAGE_SIZE];
     int const pos_in_page = seq_pos % PAGE_SIZE;
-    T *dst = paged_cache + (page_idx * PAGE_STRIDE + pos_in_page) * D_K;
+    T *dst = paged_cache + (size_t)page_idx * PAGE_STRIDE + (size_t)pos_in_page * D_K;
     T const *src_lat = c_latent_new + tok * D_V;
     T const *src_pe = k_pe_new + tok * K_PE_ROW_STRIDE;
 
@@ -130,7 +130,7 @@ __device__ __forceinline__ void mla_kv_cache_gather_sm100_task_impl(
         int const page_idx = page_indices[seq_pos / PAGE_SIZE];
         int const pos_in_page = seq_pos % PAGE_SIZE;
         v[k] = *reinterpret_cast<uint4 const *>(
-            paged_cache + (long)(page_idx * PAGE_STRIDE + pos_in_page) * D_K +
+            paged_cache + (size_t)page_idx * PAGE_STRIDE + (size_t)pos_in_page * D_K +
             d);
         dsts[k] = contiguous_kv + (long)seq_pos * D_K + d;
       }
@@ -146,7 +146,7 @@ __device__ __forceinline__ void mla_kv_cache_gather_sm100_task_impl(
       int const pos_in_page = seq_pos % PAGE_SIZE;
       *reinterpret_cast<uint4 *>(contiguous_kv + (long)seq_pos * D_K + d) =
           *reinterpret_cast<uint4 const *>(
-              paged_cache + (long)(page_idx * PAGE_STRIDE + pos_in_page) * D_K +
+              paged_cache + (size_t)page_idx * PAGE_STRIDE + (size_t)pos_in_page * D_K +
               d);
     }
   }
