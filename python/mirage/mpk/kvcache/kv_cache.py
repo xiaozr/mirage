@@ -25,12 +25,6 @@ def format_bytes(nbytes: int) -> str:
     return f"{nbytes} B"
 
 
-@dataclass
-class KVGroupConfig:
-    block_size: int
-    window_size: int = 0
-
-
 def resolve_max_tokens_per_request(max_tokens_per_request: Optional[int],
                                    max_num_batched_tokens: int) -> int:
     if max_tokens_per_request is None:
@@ -97,10 +91,6 @@ class KVCache:
             return "+".join(dict.fromkeys(m.stream_name for m in self.members))
 
         @property
-        def layer_ids(self) -> Tuple[int, ...]:
-            return tuple(m.layer_id for m in self.members)
-
-        @property
         def used_bytes(self) -> int:
             return sum(m.page_bytes for m in self.members)
 
@@ -110,14 +100,10 @@ class KVCache:
     flat_streams: Tuple[FlatStream, ...] = ()
     _layouts: Optional[dict] = None
     _declared: Tuple[KVStream, ...] = ()
-    _merged_name: Optional[dict] = None
     _pool: Optional[torch.Tensor] = None
     _views: Optional[dict] = None
     _flat: Optional[torch.Tensor] = None
     _flat_views: Optional[dict] = None
-
-    def group_specs(self):
-        return [KVGroupConfig(g.block_size, g.window_size) for g in self.groups]
 
     @property
     def flat_bytes(self) -> int:
@@ -175,10 +161,9 @@ class KVCache:
         return hit
 
     def _group_of(self, stream: KVStream, layer_id: int) -> Tuple[int, int]:
-        name = self._merged_name.get(stream.name, stream.name)
         return next((g.group_id, i) for g in self.groups
                     for i, m in enumerate(g.members)
-                    if m.stream_name == name and m.layer_id == layer_id)
+                    if m.stream_name == stream.name and m.layer_id == layer_id)
 
     def _materialize(self, device: str = "cuda"):
         self._pool, self._views = self._allocate_pool(device)

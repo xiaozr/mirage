@@ -1639,6 +1639,7 @@ static std::map<std::string, void *> global_model_tensors;
 // meta_tensors[p + 9]: pinned_step
 // meta_tensors[p + 10]: pinned_inbox_tokens
 // meta_tensors[p + 11]: pinned_rid_at_row
+// last, with MPK_KV_EVENT_LOG: kv_event_log
 
 extern "C" void init_request_resources() {
   init_kernel<<<dim3(1, 1, 1), dim3(INIT_NUM_THREADS, 1, 1)>>>(
@@ -1672,11 +1673,6 @@ extern "C" void
   for (size_t i = 0; i < model_tensor_names.size(); i++) {
     global_model_tensors[model_tensor_names[i]] = model_tensor_ptrs[i];
   }
-  // meta_tensors[0..6] are always required.
-  // meta_tensors[7 .. 7+MPK_NUM_KV_GROUPS*5-1]: per-group KV buffers,
-  //   [indptr, indices, last_page_len, num_pages, first_page] × G groups.
-  // meta_tensors[7+G*5 .. +11]: pinned ring pointers (MODE_ONLINE_PINNED only,
-  //   passed as CPU-side void* from Python's pinned tensors)
   size_t expected_num_meta = 7 + MPK_NUM_KV_GROUPS * 5;
 #if defined(MODE_ONLINE_PINNED)
   expected_num_meta += 12;
@@ -1723,8 +1719,6 @@ extern "C" void
       kv_worst_case_pages_per_request;
 #if defined(MODE_ONLINE_PINNED)
   {
-    // Group buffers occupy [7, 7 + 5*MPK_NUM_KV_GROUPS); the pinned-ring
-    // buffers start right after, so their base floats with the group count.
     int pbase = 7 + MPK_NUM_KV_GROUPS * 5;
     global_runtime_config.pinned_req_ready =
         static_cast<int32_t volatile *>(meta_tensors[pbase + 0]);

@@ -234,7 +234,6 @@ if __name__ == "__main__":
         with torch.device("cuda"):
             tokenizer = AutoTokenizer.from_pretrained(model_name)
 
-    # Exactly one cache exists and the model holds it.
     kv_plan = model.model.kv_plan
     if args.use_mirage:
         print(kv_plan.describe())

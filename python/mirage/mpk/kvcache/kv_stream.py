@@ -1,4 +1,4 @@
-from dataclasses import dataclass, fields, replace
+from dataclasses import dataclass
 from enum import Enum
 from math import prod
 from typing import Optional, Tuple
@@ -81,35 +81,3 @@ class FlatStream:
     @property
     def nbytes(self) -> int:
         return len(self.layers) * self.capacity * self.per_entry_bytes
-
-
-def _hashable(v):
-    if isinstance(v, (list, tuple)):
-        return tuple(_hashable(x) for x in v)
-    return v
-
-
-def _merge_identical_streams(streams):
-    """Fold streams with the same page layout into one.
-
-    Returns (streams, {declared name: merged name}).
-    """
-    key_fields = [f.name for f in fields(KVStream)
-                  if f.name not in ("name", "layers")]
-    folded = {}
-    for s in streams:
-        key = tuple(_hashable(getattr(s, f)) for f in key_fields)
-        folded.setdefault(key, []).append(s)
-
-    out, merged_name = [], {}
-    for group in folded.values():
-        layers = [l for s in group for l in s.layers]
-        assert len(set(layers)) == len(layers), \
-            f"streams {[s.name for s in group]} share a layer and a layout"
-        merged = group[0]
-        if len(group) > 1:
-            merged = replace(merged, name="+".join(s.name for s in group),
-                             layers=tuple(sorted(layers)))
-        out.append(merged)
-        merged_name.update({s.name: merged.name for s in group})
-    return out, merged_name

@@ -454,7 +454,7 @@ class PersistentKernel:
         self.max_num_batched_requests = max_num_batched_requests
         self.max_num_batched_tokens = max_num_batched_tokens
         self.kv_plan = kv_plan
-        self.kv_groups = kv_plan.group_specs()
+        self.kv_groups = kv_plan.groups
         self.max_num_pages = kv_plan.max_num_pages
         self.max_tokens_per_request = resolve_max_tokens_per_request(
             max_tokens_per_request, max_num_batched_tokens)
@@ -1214,20 +1214,13 @@ class PersistentKernel:
 
     def _resolve_kv_block_size(self, group_id, cache_dt=None,
                                cache_page_dim=1, layer_window=0):
-        """kv_groups[group_id].block_size is the single source of truth for a
-        paged layer's logical block size, and the attached paged cache's page
-        dimension must agree."""
-        assert 0 <= group_id < len(self.kv_groups), (
-            f"group_id {group_id} out of range: {len(self.kv_groups)} "
-            f"kv_group(s) declared")
         block_size = self.kv_groups[group_id].block_size
         if cache_dt is not None:
             got = cache_dt.dim(cache_page_dim)
             assert got == block_size, (
                 f"paged cache page dim {got} != kv_groups[{group_id}]"
                 f".block_size {block_size}")
-        # Recycling a windowed group's pages is only safe while EVERY layer
-        # on that page table masks with the same window.
+        # A window group recycles pages, so every layer on it needs that window.
         group_window = self.kv_groups[group_id].window_size
         assert layer_window == group_window, (
             f"a layer with window_size {layer_window} reads KV group "

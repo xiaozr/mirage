@@ -4,7 +4,7 @@ from typing import Optional
 
 import torch
 
-from .kv_stream import KVSpec, _itemsize, _merge_identical_streams
+from .kv_stream import KVSpec, _itemsize
 from .kv_cache import (format_bytes, KVCache, pages_per_request,
                        resolve_max_tokens_per_request)
 
@@ -35,8 +35,7 @@ def build_kv_cache(streams, *,
     names = [st.name for st in streams]
     assert len(set(names)) == len(names), f"duplicate stream names {names}"
     flat = [st for st in streams if not st.paged]
-    paged, merged_name = _merge_identical_streams(
-        [st for st in streams if st.paged])
+    paged = [st for st in streams if st.paged]
     if flat:
         assert max_seq_length is not None, "unpaged streams need max_seq_length"
         assert max_num_batched_requests == 1, \
@@ -52,7 +51,6 @@ def build_kv_cache(streams, *,
     plan._layouts = {st.name: list(st.components) for st in paged}
     plan.flat_streams = tuple(st._flat(max_seq_length) for st in flat)
     plan._declared = tuple(streams)
-    plan._merged_name = merged_name
 
     if max_num_pages is None:
         assert kv_budget is not None, "give kv_budget or max_num_pages"
@@ -149,9 +147,8 @@ def _class_tokens(specs, block_size: int, tiles):
 
 
 def _pack_layers(units, block_bytes: int):
-    """Pack units (lists of (member, bytes)) into blocks greedily, in order.
-    A unit larger than a block is split into its members. Returns the groups
-    as lists of members, and whether any unit was split."""
+    """Pack units (lists of (member, bytes)) into blocks greedily, in order,
+    splitting a unit larger than a block into its members."""
     groups, cur, used, split = [], [], 0, False
     for unit in units:
         pieces = ([unit] if sum(b for _, b in unit) <= block_bytes
@@ -176,18 +173,10 @@ def plan_kv_groups(specs,
                    max_tokens_per_request: int = 1) -> KVCache:
     """Group KVSpecs into page tables over one block-major pool.
 
-    Only full-attention caches grow with a request, so they set the block
-    and fill it; window and bounded caches pack into it.
-
-    1. Specs with the same lifetime form a class with one tokens-per-page
-       value T (_class_tokens); each class is packed separately.
-    2. The block is block_bytes if given, else m times the bytes of the whole
-       full class at T. Every m up to where each class fits one group is
-       tried; the plan with the least waste per request (_request_waste)
-       wins, and among equals the one with fewest groups.
-    3. Each class is packed greedily by layer into blocks (by cache if a
-       layer does not fit one block).
-    4. Each group scales its T by the largest integer that still fits.
+    Specs with the same lifetime share one tokens-per-page value T. The block
+    is block_bytes if given, else m times the full class's bytes at T, with
+    the m of least _request_waste (then fewest groups). Each class is packed
+    greedily by layer, and each group scales T up to fill the block.
     """
     specs = list(specs)
     order_of = {s.name: i for i, s in enumerate(specs)}

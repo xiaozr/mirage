@@ -55,7 +55,7 @@ _MOE_FP8_MMA_M = 128
 
 def kv_streams(config, world_size: int = 1,
                num_mtp_layers: Optional[int] = None):
-    """DeepSeek-V3 keeps ONE latent entry per token per layer.
+    """DeepSeek-V3 keeps one latent entry per token per layer.
 
     num_mtp_layers defaults to the checkpoint's num_nextn_predict_layers. Pass
     0 to leave the MTP slot out when MTP is off.

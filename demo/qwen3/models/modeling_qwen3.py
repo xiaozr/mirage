@@ -413,8 +413,7 @@ class Qwen3Model(Qwen3PreTrainedModel):
         super().__init__(config)
         self.padding_idx = config.pad_token_id
         self.vocab_size = config.vocab_size
-        # The cache is built HERE, not by the caller, because from_pretrained
-        # cannot carry an object through GenerationConfig.
+        # Built here because from_pretrained cannot pass a cache object in.
         kv_plan = kv_plan or build_kv_cache(
             qwen3_kv_streams(config, world_size),
             block_size=page_size,

@@ -155,9 +155,7 @@ def main():
             print(f"[{tag}] FAILED: disagrees with the reference")
             ok = False
 
-        # Slot isolation: every case shares the page table and writes the
-        # same K rows, so a slot resolved wrong would still look right in the
-        # output. It shows up here: the rows must be in THIS layer's slot.
+        # Every case writes the same K rows, so a wrong slot only shows here.
         if not torch.equal(k_view[slot, 0, :NUM_TOKENS, 0], k_new):
             print(f"[{tag}] FAILED: K rows are not in slot {slot} of page 0")
             ok = False

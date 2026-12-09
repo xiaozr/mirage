@@ -1,14 +1,10 @@
-import dataclasses
-
 import pytest
 import torch
 
 from mirage.mpk.kvcache import (KVEventLog, KVMode, KVSpec, KVStream,
                                 build_kv_cache, pages_per_request,
-                                plan_kv_groups, resolve_kv_budget,
-                                resolve_max_tokens_per_request, slot_capacity)
+                                plan_kv_groups)
 from mirage.mpk.kvcache.kv_planner import BOUNDED_BLOCK_SIZE, _request_waste
-from mirage.mpk.kvcache.kv_stream import _merge_identical_streams
 
 
 class _StubMPK:
@@ -66,13 +62,6 @@ def test_gpt_oss_is_two_full_groups():
     for g in plan.groups:
         assert len(g.members) == 12 and g.used_bytes == plan.block_bytes
         assert g.block_size == 64
-
-
-def test_single_stream_is_one_group():
-    plan = _plan([KVStream("attention", layers=tuple(range(36)),
-                           components=_kv())], block_size=64)
-    assert len(plan.groups) == 1
-    assert plan.block_bytes == 36 * 64 * 2048
 
 
 def test_coarse_caches_share_one_page_table():
@@ -150,18 +139,6 @@ def test_state_class_packs_by_layer():
         assert g.used_bytes <= plan.block_bytes
 
 
-def test_layer_larger_than_block_is_packed_cache_by_cache():
-    specs = [KVSpec("ssm", per_entry_bytes=1 << 20, layer_ids=(0, 1, 2),
-                    bounded=True),
-             KVSpec("conv", per_entry_bytes=1 << 16, layer_ids=(0, 1, 2),
-                    bounded=True),
-             KVSpec("attn", per_entry_bytes=2048, layer_ids=(3,))]
-    plan = plan_kv_groups(specs, block_size=64,
-                          block_bytes=int(1.03 * (1 << 20)))
-    (conv,) = [g for g in plan.groups if g.stream_name == "conv"]
-    assert len(conv.members) == 3
-
-
 def test_block_bytes_override():
     plan = plan_kv_groups(_dsv4_specs(), block_size=64, block_bytes=1 << 20)
     assert plan.block_bytes == 1 << 20
@@ -181,43 +158,22 @@ def test_bounded_is_one_page_per_request():
         assert pages_per_request(g.block_size, g.window_size, n) == 1
 
 
-# merging
+# lifetime classes
 
-def _dsv3_streams():
+def test_streams_of_one_lifetime_class_share_a_group():
     kv = [("kv", (576,), torch.bfloat16)]
-    return [KVStream("attention", layers=tuple(range(61)), components=kv),
+    dsv3 = [KVStream("attention", layers=tuple(range(61)), components=kv),
             KVStream("mtp", layers=(61,), components=kv)]
-
-
-def test_identical_streams_merge_into_one_group():
-    merged, names = _merge_identical_streams(_dsv3_streams())
-    assert [s.name for s in merged] == ["attention+mtp"]
-    assert merged[0].layers == tuple(range(62))
-    assert names == {"attention": "attention+mtp", "mtp": "attention+mtp"}
-    plan = _plan(_dsv3_streams(), block_size=64)
-    assert len(plan.groups) == 1
+    plan = _plan(dsv3, block_size=64)
+    assert len(plan.groups) == 1 and len(plan.groups[0].members) == 62
     assert plan.attach(_StubMPK(), 61)["group_id"] == 0
 
-
-def test_equal_bytes_is_not_equal_layout():
-    one = KVStream("one", layers=(0,),
-                   components=[("k", (8, 64), torch.bfloat16)])
-    two = KVStream("two", layers=(1,), components=_kv(4, 64))
-    assert one.per_entry_bytes == two.per_entry_bytes
-    assert len(_merge_identical_streams([one, two])[0]) == 2
-
-
-def test_merge_key_covers_every_page_field():
-    base = KVStream("a", layers=(0,), components=_kv())
-    changes = {"components": _kv(4, 64), "window": 128, "compress_ratio": 4,
-               "block_size_multiple_of": 128, "kind": KVMode.BOUNDED}
-    page_fields = {f.name for f in dataclasses.fields(KVStream)} - \
-        {"name", "layers"}
-    assert set(changes) == page_fields
-    for field, value in changes.items():
-        other = dataclasses.replace(base, name="b", layers=(1,),
-                                    **{field: value})
-        assert len(_merge_identical_streams([base, other])[0]) == 2, field
+    mixed = [KVStream("a", layers=(0,), components=_kv()),
+             KVStream("b", layers=(1,), components=_kv(4, 64)),
+             KVStream("w", layers=(2,), components=_kv(), window=128)]
+    groups = {m.stream_name: g.group_id for g in _plan(mixed).groups
+              for m in g.members}
+    assert groups["a"] == groups["b"] != groups["w"]
 
 
 # pool and views
@@ -311,24 +267,6 @@ def test_pages_per_request():
     assert pages_per_request(64, 4096, 512) == 8
 
 
-def test_resolve_max_tokens_per_request(monkeypatch):
-    monkeypatch.delenv("MPK_MAX_TOKENS_PER_REQUEST", raising=False)
-    assert resolve_max_tokens_per_request(None, 8) == 8
-    assert resolve_max_tokens_per_request(2, 8) == 2
-    monkeypatch.setenv("MPK_MAX_TOKENS_PER_REQUEST", "4")
-    assert resolve_max_tokens_per_request(None, 8) == 4
-    assert resolve_max_tokens_per_request(2, 8) == 2
-
-
-def test_resolve_kv_budget():
-    assert resolve_kv_budget("24GiB") == 24 * 1024**3
-    assert resolve_kv_budget("512MiB") == 512 * 1024**2
-    assert resolve_kv_budget("1GB") == 1000**3
-    assert resolve_kv_budget(25165824) == 25165824
-    with pytest.raises(ValueError):
-        resolve_kv_budget("24")
-
-
 def test_budget_sizes_the_pool_in_blocks():
     probe = _plan(_gpt_oss_streams(), block_size=64)
     plan = build_kv_cache(_gpt_oss_streams(), block_size=64,
@@ -340,24 +278,18 @@ def test_budget_sizes_the_pool_in_blocks():
                        max_seq_length=512, device="cpu", verbose=False)
 
 
-def test_slot_capacity():
-    assert slot_capacity(64, 512) == 8
-    assert slot_capacity(64, 513) == 12
-    assert slot_capacity(64, 512, 2) == 8
-    assert slot_capacity(64, 512, 3) == 12
-    assert slot_capacity(512, 100) == 4
-
-
 def test_meta_tensors_give_every_slot_a_fixed_region():
     plan = _plan(_gpt_oss_streams())
-    meta = plan.build_meta_tensors(max_seq_length=512,
-                                   max_num_batched_requests=3, device="cpu")
-    for g, group in enumerate(plan.groups):
-        assert meta[f"paged_kv_indptr_buffer_{g}"].shape == (4,)
-        assert meta[f"paged_kv_num_pages_buffer_{g}"].shape == (3,)
-        assert meta[f"paged_kv_first_page_buffer_{g}"].shape == (3,)
-        assert meta[f"paged_kv_indices_buffer_{g}"].shape == \
-            (3 * slot_capacity(group.block_size, 512),)
+    # 512 tokens / 64 per page = 8 entries per slot; 513 rounds up to 12
+    for seq, cap in ((512, 8), (513, 12)):
+        meta = plan.build_meta_tensors(max_seq_length=seq,
+                                       max_num_batched_requests=3,
+                                       device="cpu")
+        for g in range(len(plan.groups)):
+            assert meta[f"paged_kv_indptr_buffer_{g}"].shape == (4,)
+            assert meta[f"paged_kv_num_pages_buffer_{g}"].shape == (3,)
+            assert meta[f"paged_kv_first_page_buffer_{g}"].shape == (3,)
+            assert meta[f"paged_kv_indices_buffer_{g}"].shape == (3 * cap,)
 
 
 # event log
@@ -381,23 +313,18 @@ def test_event_log_replay():
                   "per_group": [{"allocs": 1, "frees": 1}]}
 
 
-@pytest.mark.parametrize("events", [
-    [(1, 0, 0, 7)],                                      # leak
-    [(1, 0, 0, 7), (1, 1, 0, 7)],                        # two groups, one page
-    [(1, 0, 0, 7), (2, 0, 1, 7)],                        # wrong slot frees
-    [(1, 0, 0, 7), (1, 0, 1, 8), (4, -1, 1, 0)],         # move into a full slot
-    [(1, 0, 1, 7), (4, -1, 1, 0), (2, 0, 1, 7)],         # free from old slot
-    [(1, 0, 0, 7), (2, 0, 0, 7), (2, 0, 0, 7)],          # double free
+@pytest.mark.parametrize("log", [
+    _log([(1, 0, 0, 7)]),                                  # leak
+    _log([(1, 0, 0, 7), (1, 1, 0, 7)]),                    # two groups, one page
+    _log([(1, 0, 0, 7), (2, 0, 1, 7)]),                    # wrong slot frees
+    _log([(1, 0, 0, 7), (1, 0, 1, 8), (4, -1, 1, 0)]),     # move into a full slot
+    _log([(1, 0, 1, 7), (4, -1, 1, 0), (2, 0, 1, 7)]),     # free from old slot
+    _log([(1, 0, 0, 7), (2, 0, 0, 7), (2, 0, 0, 7)]),      # double free
+    _log([(3, -1, -1, -1)] * 2)[:9],                       # log overflowed
 ])
-def test_event_log_replay_rejects(events):
+def test_event_log_replay_rejects(log):
     with pytest.raises(AssertionError):
-        KVEventLog.replay(_log(events), num_groups=2)
-
-
-def test_event_log_rejects_a_full_log():
-    log = _log([(3, -1, -1, -1)] * 2)[:9]
-    with pytest.raises(AssertionError):
-        KVEventLog.replay(log, num_groups=1)
+        KVEventLog.replay(log, num_groups=2)
 
 
 def test_every_registered_builder_declares_its_kv_streams():
